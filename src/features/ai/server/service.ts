@@ -7,11 +7,13 @@ import {
   ReplyDraftOutputSchema,
   NextActionSuggestionsOutputSchema,
   NeedsAttentionExplainOutputSchema,
+  ReceptionistReplyOutputSchema,
   type ClientSummaryOutput,
   type ConversationSummaryOutput,
   type ReplyDraftOutput,
   type NextActionSuggestionsOutput,
   type NeedsAttentionExplainOutput,
+  type ReceptionistReplyOutput,
 } from "../schemas/ai.schema";
 import {
   buildClientSummaryPrompt,
@@ -19,6 +21,7 @@ import {
   buildReplyDraftPrompt,
   buildNextActionPrompt,
   buildNeedsAttentionPrompt,
+  buildReceptionistReplyPrompt,
   type NeedsAttentionPromptInput,
 } from "../prompts";
 import {
@@ -26,11 +29,13 @@ import {
   assembleConversationContext,
   assembleReplyDraftContext,
   assembleNextActionContext,
+  assembleReceptionistContext,
 } from "../domain/context-assembler";
 import {
   guardSuggestedActions,
   sanitizeReplyDraft,
 } from "../domain/guardrails";
+import { validateItalianResponse } from "../domain/italian-validator";
 import { globalAiRateLimiter, withBoundedRetry } from "./rate-limiter";
 import { AiRateLimitError } from "../providers/types";
 
@@ -352,6 +357,139 @@ export async function generateReplyDraft(
     const safeOutput: ReplyDraftOutput = {
       ...result.data,
       draftReply: sanitizedReply,
+    };
+
+    if (runId) {
+      await executor
+        .update(aiRuns)
+        .set({
+          status: "completed",
+          inputTokens: result.usage?.inputTokens,
+          outputTokens: result.usage?.outputTokens,
+          model: result.model,
+          result: safeOutput,
+          completedAt: new Date(),
+        })
+        .where(eq(aiRuns.id, runId));
+    }
+
+    return safeOutput;
+  } catch (error: any) {
+    if (runId) {
+      await executor
+        .update(aiRuns)
+        .set({
+          status: "failed",
+          error: error?.message || String(error),
+          completedAt: new Date(),
+        })
+        .where(eq(aiRuns.id, runId));
+    }
+    throw error;
+  }
+}
+
+export async function generateReceptionistReply(
+  executor: any,
+  context: StudioUserContext,
+  conversationId: string,
+  requestKey?: string,
+  options?: { maxRecentMessages?: number }
+): Promise<ReceptionistReplyOutput> {
+  const rateLimitKey = `${context.studioId}:${context.userId}`;
+  const rateCheck = globalAiRateLimiter.checkRateLimit(rateLimitKey);
+  if (!rateCheck.allowed) {
+    throw new AiRateLimitError(
+      `Rate limit exceeded. Please wait ${Math.ceil(rateCheck.resetInMs / 1000)} seconds.`
+    );
+  }
+
+  if (requestKey) {
+    const existing = await executor.query.aiRuns.findFirst({
+      where: and(
+        eq(aiRuns.studioId, context.studioId),
+        eq(aiRuns.requestKey, requestKey)
+      ),
+    });
+    if (existing && existing.status === "completed" && existing.result) {
+      return existing.result as ReceptionistReplyOutput;
+    }
+  }
+
+  const promptInput = await assembleReceptionistContext(
+    executor,
+    context.studioId,
+    conversationId,
+    options
+  );
+
+  const { systemPrompt, prompt, promptVersion } = buildReceptionistReplyPrompt(promptInput);
+  const provider = getAiProvider();
+
+  let runId: string | undefined;
+  try {
+    const [inserted] = await executor
+      .insert(aiRuns)
+      .values({
+        studioId: context.studioId,
+        userId: context.userId,
+        feature: "receptionist_reply",
+        entityType: "conversation",
+        entityId: conversationId,
+        status: "started",
+        provider: provider.name,
+        model: "copilot-v1",
+        promptVersion,
+        requestKey: requestKey || null,
+      })
+      .returning({ id: aiRuns.id });
+    runId = inserted?.id;
+  } catch (err: any) {
+    if (requestKey && String(err).includes("unique")) {
+      const existing = await executor.query.aiRuns.findFirst({
+        where: and(
+          eq(aiRuns.studioId, context.studioId),
+          eq(aiRuns.requestKey, requestKey)
+        ),
+      });
+      if (existing?.result) return existing.result as ReceptionistReplyOutput;
+    }
+  }
+
+  try {
+    const result = await withBoundedRetry(() =>
+      provider.generateStructured(
+        {
+          systemPrompt,
+          prompt,
+          schema: ReceptionistReplyOutputSchema,
+        },
+        promptVersion
+      )
+    );
+
+    // 1. Sanitize text with general PMU draft guardrails
+    const { sanitizedReply } = sanitizeReplyDraft(result.data.replyText);
+
+    // 2. Validate Italian linguistic compliance
+    const italianValidation = validateItalianResponse(sanitizedReply);
+    const requiresFollowup =
+      result.data.requiresHumanFollowup || !italianValidation.isValid;
+    const confidence = !italianValidation.isValid
+      ? Math.min(result.data.confidenceScore, italianValidation.confidence)
+      : result.data.confidenceScore;
+
+    const safetyFlags = [...(result.data.safetyFlags || [])];
+    if (!italianValidation.isValid && italianValidation.reason) {
+      safetyFlags.push(`LANGUAGE_WARNING: ${italianValidation.reason}`);
+    }
+
+    const safeOutput: ReceptionistReplyOutput = {
+      ...result.data,
+      replyText: sanitizedReply,
+      requiresHumanFollowup: requiresFollowup,
+      confidenceScore: confidence,
+      safetyFlags,
     };
 
     if (runId) {

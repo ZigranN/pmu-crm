@@ -8,11 +8,13 @@ import {
   GenerateClientSummaryInputSchema,
   GenerateConversationSummaryInputSchema,
   GenerateReplyDraftInputSchema,
+  GenerateReceptionistReplyInputSchema,
   GenerateNextActionSuggestionsInputSchema,
   ExplainNeedsAttentionInputSchema,
   type GenerateClientSummaryInput,
   type GenerateConversationSummaryInput,
   type GenerateReplyDraftInput,
+  type GenerateReceptionistReplyInput,
   type GenerateNextActionSuggestionsInput,
   type ExplainNeedsAttentionInput,
 } from "../schemas/ai.schema";
@@ -20,6 +22,7 @@ import {
   generateClientSummary,
   generateConversationSummary,
   generateReplyDraft,
+  generateReceptionistReply,
   generateNextActionSuggestions,
   explainNeedsAttentionItem,
 } from "./service";
@@ -63,6 +66,20 @@ export async function generateReplyDraftAction(input: GenerateReplyDraftInput) {
     { studioId: context.studioId, userId: context.userId },
     parsed.conversationId,
     parsed.tone,
+    parsed.requestKey
+  );
+
+  return res;
+}
+
+export async function generateReceptionistReplyAction(input: GenerateReceptionistReplyInput) {
+  const parsed = GenerateReceptionistReplyInputSchema.parse(input);
+  const context = await requireBrowserStudioPermission(PERMISSIONS.AI_USE);
+
+  const res = await generateReceptionistReply(
+    db,
+    { studioId: context.studioId, userId: context.userId },
+    parsed.conversationId,
     parsed.requestKey
   );
 

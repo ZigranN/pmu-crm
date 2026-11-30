@@ -1,8 +1,18 @@
 import "server-only";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { db } from "@/db";
-import { studios, clients } from "@/db/schema";
+import {
+  studios,
+  studioMembers,
+  user,
+  clients,
+  conversations,
+  tasks,
+} from "@/db/schema";
 import { recordInboundMessage } from "@/features/conversations/server/service";
+import { generateReceptionistReply } from "@/features/ai/server/service";
+import { getStudioAiSettings } from "@/features/ai/server/knowledge-base";
+import { isHumanTakeoverRequest } from "@/features/whatsapp/server/orchestrator";
 import type {
   ParsedInstagramInboundMessage,
   InstagramInboundProcessResult,
@@ -167,13 +177,117 @@ export async function processInboundInstagramMessage(
       };
     }
 
-    // 5. Automatic AI Responses (STRICT GUARD: AI responses are disabled by default unless explicitly turned on)
-    const isAiExplicitlyEnabled =
-      options?.enableAiAutoReply === true &&
-      process.env.ENABLE_INSTAGRAM_AI_AUTOREPLY === "true";
+    const conv = recordResult.conversation;
 
-    if (isAiExplicitlyEnabled) {
-      // Reserved for explicit opt-in AI automations
+    // 5. Human Takeover Detection
+    const isTakeover = isHumanTakeoverRequest(inbound.body);
+    if (isTakeover) {
+      await database
+        .update(conversations)
+        .set({
+          autoReplyMode: "HUMAN",
+          lastStaffInterventionAt: new Date(),
+          updatedAt: new Date(),
+        })
+        .where(and(eq(conversations.id, conv.id), eq(conversations.studioId, studio.id)));
+
+      const [assignee] = await database
+        .select({ userId: studioMembers.userId })
+        .from(studioMembers)
+        .where(and(eq(studioMembers.studioId, studio.id), eq(studioMembers.isActive, true)))
+        .limit(1);
+
+      const assignedToId =
+        assignee?.userId || (await database.select({ id: user.id }).from(user).limit(1))[0]?.id;
+
+      if (assignedToId) {
+        await database.insert(tasks).values({
+          studioId: studio.id,
+          clientId: client.id,
+          assignedToId,
+          title: "Richiesta operatore umano su Instagram Direct",
+          description: `Cliente ${client.fullName} (${inbound.senderUsername || inbound.senderId}) ha richiesto assistenza diretta: "${inbound.body}"`,
+          type: "no_reply",
+          priority: "urgent",
+          status: "pending",
+          dueAt: new Date(),
+        });
+      }
+
+      return {
+        success: true,
+        deduplicated: false,
+        isEcho: false,
+        messageId: recordResult.message.id,
+        conversationId: conv.id,
+        studioId: studio.id,
+        clientId: client.id,
+        reason: "Richiesta operatore registrata; modalità impostata su HUMAN.",
+      };
+    }
+
+    // 6. Governance Check: Conversation-level mode (AUTO vs HUMAN / PAUSED)
+    if (conv.autoReplyMode === "HUMAN" || conv.autoReplyMode === "PAUSED" || conv.assignedUserId) {
+      return {
+        success: true,
+        deduplicated: false,
+        isEcho: false,
+        messageId: recordResult.message.id,
+        conversationId: conv.id,
+        studioId: studio.id,
+        clientId: client.id,
+        reason: `Automated reply suppressed: conversation is in ${conv.autoReplyMode} mode or staff assigned.`,
+      };
+    }
+
+    // 7. Studio-level AI Settings and Safety Gates
+    const aiSettings = await getStudioAiSettings(studio.id, database);
+    const isAiAllowed =
+      options?.enableAiAutoReply === true ||
+      (aiSettings.autoReplyEnabled === true &&
+        !aiSettings.emergencyKillSwitch &&
+        conv.autoReplyMode === "AUTO" &&
+        process.env.ENABLE_INSTAGRAM_AI_AUTOREPLY === "true");
+
+    if (!isAiAllowed) {
+      return {
+        success: true,
+        deduplicated: false,
+        isEcho: false,
+        messageId: recordResult.message.id,
+        conversationId: conv.id,
+        studioId: studio.id,
+        clientId: client.id,
+      };
+    }
+
+    // 8. Generate Italian AI Receptionist Response
+    const receptionistOutput = await generateReceptionistReply(
+      database,
+      { studioId: studio.id, userId: "system" },
+      conv.id,
+      `auto-ig-${inbound.providerMessageId || Date.now()}`
+    );
+
+    if (receptionistOutput.requiresHumanFollowup || receptionistOutput.confidenceScore < 0.7) {
+      await database
+        .update(conversations)
+        .set({
+          autoReplyMode: "HUMAN",
+          updatedAt: new Date(),
+        })
+        .where(and(eq(conversations.id, conv.id), eq(conversations.studioId, studio.id)));
+
+      return {
+        success: true,
+        deduplicated: false,
+        isEcho: false,
+        messageId: recordResult.message.id,
+        conversationId: conv.id,
+        studioId: studio.id,
+        clientId: client.id,
+        reason: "Escalated to human staff due to safety flags or low confidence.",
+      };
     }
 
     return {
@@ -181,7 +295,7 @@ export async function processInboundInstagramMessage(
       deduplicated: false,
       isEcho: false,
       messageId: recordResult.message.id,
-      conversationId: recordResult.conversation.id,
+      conversationId: conv.id,
       studioId: studio.id,
       clientId: client.id,
     };

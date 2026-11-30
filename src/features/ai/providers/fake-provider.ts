@@ -219,6 +219,18 @@ export class FakeAiProvider implements AiProvider {
           blockers: [],
         };
 
+      case "receptionist_reply.v1":
+        return {
+          replyText:
+            "Gentile cliente, grazie per averci contattato! Il trattamento di Powder Brows per sopracciglia ha una durata media di 12-24 mesi. Per confermare l'appuntamento è richiesto un acconto di 50 euro, deducibile dal totale. Rimaniamo a disposizione per qualsiasi domanda.",
+          tone: "warm_professional",
+          inquiryType: "brows",
+          safetyFlags: [],
+          requiresHumanFollowup: false,
+          confidenceScore: 0.95,
+          reasoning: "Risposta informativa e cordiale basata sulla base di conoscenza approvata dello studio.",
+        };
+
       default:
         return {
           summary: "Default mock response for prompt",

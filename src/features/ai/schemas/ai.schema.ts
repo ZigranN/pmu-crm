@@ -109,6 +109,32 @@ export const NeedsAttentionExplainOutputSchema = z.object({
 
 export type NeedsAttentionExplainOutput = z.infer<typeof NeedsAttentionExplainOutputSchema>;
 
+// 6. Receptionist Reply Output (Phase A & B Italian Autonomous / Copilot Receptionist)
+export const ReceptionistReplyOutputSchema = z.object({
+  replyText: z.string().min(1),
+  tone: z.enum(["warm_professional", "reassuring", "informative"]).default("warm_professional"),
+  inquiryType: z
+    .enum([
+      "brows",
+      "lips",
+      "eyeliner",
+      "touch_up",
+      "removal",
+      "pricing",
+      "aftercare",
+      "consultation",
+      "medical_safety",
+      "general",
+    ])
+    .default("general"),
+  safetyFlags: z.array(z.string()).default([]),
+  requiresHumanFollowup: z.boolean().default(false),
+  confidenceScore: z.number().min(0).max(1).default(1.0),
+  reasoning: z.string().optional(),
+});
+
+export type ReceptionistReplyOutput = z.infer<typeof ReceptionistReplyOutputSchema>;
+
 // Inputs for Server Actions
 export const GenerateClientSummaryInputSchema = z.object({
   clientId: z.string().uuid(),
@@ -128,6 +154,12 @@ export const GenerateReplyDraftInputSchema = z.object({
   requestKey: z.string().optional(),
 });
 export type GenerateReplyDraftInput = z.infer<typeof GenerateReplyDraftInputSchema>;
+
+export const GenerateReceptionistReplyInputSchema = z.object({
+  conversationId: z.string().uuid(),
+  requestKey: z.string().optional(),
+});
+export type GenerateReceptionistReplyInput = z.infer<typeof GenerateReceptionistReplyInputSchema>;
 
 export const GenerateNextActionSuggestionsInputSchema = z.object({
   clientId: z.string().uuid(),

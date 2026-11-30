@@ -8,6 +8,11 @@ import {
   type AutoReplyMode,
 } from "@/db/schema";
 
+export {
+  type PmuKnowledgeCategory,
+  type AutoReplyMode,
+};
+
 export interface KnowledgeBaseEntry {
   id: string;
   studioId: string;

@@ -8,12 +8,16 @@ import {
   clientMedicalProfiles,
   cycleConsents,
   cycleMedicalClearances,
+  studios,
+  aiRuns,
 } from "@/db/schema";
-import { eq, and, desc } from "drizzle-orm";
+import { eq, and, desc, asc } from "drizzle-orm";
 import type { ClientSummaryPromptInput } from "../prompts/client-summary.prompt";
 import type { ConversationSummaryPromptInput } from "../prompts/conversation-summary.prompt";
 import type { ReplyDraftPromptInput } from "../prompts/reply-draft.prompt";
 import type { NextActionPromptInput } from "../prompts/next-action.prompt";
+import type { ReceptionistReplyPromptInput } from "../prompts/receptionist-reply.prompt";
+import { findRelevantKnowledge, getStudioAiSettings } from "../server/knowledge-base";
 
 export class ContextRedactor {
   static redactSensitivePatterns(text: string): string {
@@ -298,5 +302,181 @@ export async function assembleNextActionContext(
     needsAttentionReasons: client.clientStatus === "requires_attention" ? ["Client requires attention"] : [],
     unreadInboundMessagesCount: 0,
     balanceCents: 0,
+  };
+}
+
+/**
+ * Assembles persistent context for the Italian AI Receptionist (Phase A & B).
+ * Combines chronological conversation messages, bounded window memory,
+ * verified CRM client facts (cycles, appointments, sanitized medical alerts),
+ * and relevant approved studio knowledge snippets.
+ */
+export async function assembleReceptionistContext(
+  dbInstance: any,
+  studioId: string,
+  conversationId: string,
+  options?: { maxRecentMessages?: number }
+): Promise<ReceptionistReplyPromptInput> {
+  // 1. Fetch conversation with strict studio isolation
+  const conv = await dbInstance.query.conversations.findFirst({
+    where: and(eq(conversations.id, conversationId), eq(conversations.studioId, studioId)),
+    with: {
+      client: true,
+    },
+  });
+
+  if (!conv) {
+    throw new Error(`Conversation ${conversationId} not found in studio ${studioId}`);
+  }
+
+  const client = conv.client;
+  if (!client) {
+    throw new Error(`Client associated with conversation ${conversationId} not found in studio ${studioId}`);
+  }
+
+  // 2. Fetch studio details
+  const studio = await dbInstance.query.studios.findFirst({
+    where: eq(studios.id, studioId),
+  });
+  const studioName = studio?.name || "Alty – The Art of the Skin";
+
+  // 3. Fetch studio AI settings
+  const aiSettings = await getStudioAiSettings(studioId, dbInstance);
+
+  // 4. Fetch all messages in strict chronological order
+  const maxRecent = options?.maxRecentMessages || 12;
+  const rawMsgs = await dbInstance.query.conversationMessages.findMany({
+    where: and(
+      eq(conversationMessages.conversationId, conversationId),
+      eq(conversationMessages.studioId, studioId)
+    ),
+    orderBy: [asc(conversationMessages.sentAt)],
+  });
+
+  // Extract channel from the most recent message or fallback to WhatsApp
+  const lastMsg = rawMsgs[rawMsgs.length - 1];
+  const activeChannel = (lastMsg?.channel || "WHATSAPP") as
+    | "WHATSAPP"
+    | "INSTAGRAM"
+    | "MANUAL"
+    | "SMS"
+    | "EMAIL";
+
+  // 5. Memory & Bounded Window:
+  // If there are more messages than maxRecent, find or compute summary
+  let conversationSummary: string | undefined = undefined;
+  let recentSlice = rawMsgs;
+
+  if (rawMsgs.length > maxRecent) {
+    recentSlice = rawMsgs.slice(-maxRecent);
+    const earlierMsgs = rawMsgs.slice(0, rawMsgs.length - maxRecent);
+
+    // Look for recent completed summary run
+    const lastSummaryRun = await dbInstance.query.aiRuns.findFirst({
+      where: and(
+        eq(aiRuns.studioId, studioId),
+        eq(aiRuns.feature, "conversation_summary"),
+        eq(aiRuns.entityId, conversationId),
+        eq(aiRuns.status, "completed")
+      ),
+      orderBy: [desc(aiRuns.createdAt)],
+    });
+
+    if (lastSummaryRun?.result && typeof lastSummaryRun.result === "object" && (lastSummaryRun.result as any).summary) {
+      conversationSummary = (lastSummaryRun.result as any).summary;
+    } else {
+      // Deterministic fallback summary for earlier messages
+      conversationSummary = `Cronologia precedente (${earlierMsgs.length} messaggi): la cliente ${client.fullName || client.firstName} ha discusso richieste di informazioni con lo studio.`;
+    }
+  }
+
+  const formattedRecentMessages = recentSlice.map((m: any) => ({
+    direction: m.direction as "INBOUND" | "OUTBOUND",
+    senderName: m.direction === "INBOUND" ? client.fullName || "Cliente" : "Staff Studio",
+    body: ContextRedactor.redactSensitivePatterns(m.body || ""),
+    sentAt: m.sentAt ? new Date(m.sentAt).toISOString() : "unknown",
+  }));
+
+  // Ongoing check: True if there is more than 1 message or at least 1 outbound message already sent
+  const hasOutbound = rawMsgs.some((m: any) => m.direction === "OUTBOUND");
+  const isOngoingConversation = rawMsgs.length > 1 || hasOutbound;
+
+  // 6. Verified CRM facts (Active Treatment Cycles, Appointments, Medical Profile)
+  const activeCycle = await dbInstance.query.treatmentCycles.findFirst({
+    where: and(eq(treatmentCycles.clientId, client.id), eq(treatmentCycles.studioId, studioId)),
+    orderBy: [desc(treatmentCycles.createdAt)],
+  });
+
+  const nextAppt = await dbInstance.query.appointments.findFirst({
+    where: and(
+      eq(appointments.clientId, client.id),
+      eq(appointments.studioId, studioId)
+    ),
+    orderBy: [desc(appointments.startAt)],
+  });
+
+  // Sanitized medical alerts
+  const medProfile = await dbInstance.query.clientMedicalProfiles.findFirst({
+    where: eq(clientMedicalProfiles.clientId, client.id),
+  });
+  const medicalAlerts = ContextRedactor.sanitizeMedicalProfile(medProfile);
+
+  // Client memory highlights
+  const clientMemoryHighlights: string[] = [];
+  if (client.interest) clientMemoryHighlights.push(`Interesse principale: ${client.interest}`);
+  if (client.treatmentZone) clientMemoryHighlights.push(`Zona di trattamento: ${client.treatmentZone}`);
+  if (client.interestedZones && client.interestedZones.length > 0) {
+    clientMemoryHighlights.push(`Zone di interesse: ${client.interestedZones.join(", ")}`);
+  }
+  if (client.reportedPreviousPmu) {
+    clientMemoryHighlights.push("Ha riferito precedente trucco permanente eseguito altrove (valutare eventuale cover-up o rimozione).");
+  }
+  if (client.tags) clientMemoryHighlights.push(`Tag cliente: ${client.tags}`);
+
+  // 7. Dynamic knowledge base snippet retrieval
+  // Build search query from latest inbound message + client interest
+  const latestInbound = [...rawMsgs].reverse().find((m: any) => m.direction === "INBOUND");
+  const searchTerms = [
+    latestInbound?.body || "",
+    client.interest || "",
+    client.treatmentZone || "",
+    activeCycle?.zoneCode || "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  const knowledgeBaseSnippets = await findRelevantKnowledge(
+    studioId,
+    searchTerms || "pmu trattamenti prezzi aftercare",
+    5,
+    dbInstance
+  );
+
+  return {
+    studioName,
+    clientName: client.fullName || client.firstName || "Cliente",
+    channel: activeChannel,
+    isOngoingConversation,
+    conversationSummary,
+    recentMessages: formattedRecentMessages,
+    knowledgeBaseSnippets: knowledgeBaseSnippets.map((kb) => ({
+      category: kb.category,
+      title: kb.title,
+      contentIt: kb.contentIt,
+    })),
+    customerContext: {
+      clientStatus: client.clientStatus,
+      cycleStage: activeCycle?.stage,
+      serviceName: activeCycle?.zoneCode || nextAppt?.serviceSnapshot?.name || client.interest || undefined,
+      lastVisitDate: client.lastVisitDate ? new Date(client.lastVisitDate).toISOString().split("T")[0] : undefined,
+      upcomingAppointment:
+        nextAppt && nextAppt.status !== "cancelled" && nextAppt.startAt
+          ? `${new Date(nextAppt.startAt).toLocaleString()} (${nextAppt.serviceSnapshot?.name || "Trattamento"})`
+          : undefined,
+      hasActiveCycle: Boolean(activeCycle),
+      medicalAlerts,
+      clientMemoryHighlights,
+    },
+    allowedQuoteServices: (aiSettings.allowedQuoteServices as string[]) || [],
   };
 }
