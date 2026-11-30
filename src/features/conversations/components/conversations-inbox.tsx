@@ -105,19 +105,25 @@ export function ConversationsInbox({
     router.replace(`/conversations?${params.toString()}`);
   };
 
+  const lastInboundMessage = [...messages]
+      .reverse()
+      .find((message) => message.direction === "INBOUND");
+
+  const activeChannel: "INSTAGRAM" | "WHATSAPP" | "MANUAL" =
+      lastInboundMessage?.channel === "INSTAGRAM"
+          ? "INSTAGRAM"
+          : lastInboundMessage?.channel === "WHATSAPP"
+          ? "WHATSAPP"
+          : messages.some((m) => m.channel === "WHATSAPP")
+          ? "WHATSAPP"
+          : messages.some((m) => m.channel === "INSTAGRAM")
+          ? "INSTAGRAM"
+          : "MANUAL";
+
   const handleSendMessage = async (body: string) => {
     if (!activeConversation || isSending || !body.trim()) return;
 
-    const lastInboundMessage = [...messages]
-        .reverse()
-        .find((message) => message.direction === "INBOUND");
-
-    const channel: "INSTAGRAM" | "WHATSAPP" | "MANUAL" =
-        lastInboundMessage?.channel === "INSTAGRAM"
-            ? "INSTAGRAM"
-            : lastInboundMessage?.channel === "WHATSAPP"
-            ? "WHATSAPP"
-            : "MANUAL";
+    const channel = activeChannel;
 
     if (channel === "INSTAGRAM") {
       const metadata = lastInboundMessage?.providerMetadata as
@@ -391,6 +397,7 @@ export function ConversationsInbox({
                   conversation={activeConversation}
                   messages={messages}
                   staffMembers={staffMembers}
+                  activeChannel={activeChannel}
                   onSendMessage={handleSendMessage}
                   onMarkRead={handleMarkRead}
                   onAssign={handleAssign}

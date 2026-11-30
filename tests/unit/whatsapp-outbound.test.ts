@@ -23,6 +23,7 @@ let db: typeof import("@/db").db;
 let getOrCreateClientConversation: typeof import("../../src/features/conversations/server/service").getOrCreateClientConversation;
 let sendManualMessage: typeof import("../../src/features/conversations/server/service").sendManualMessage;
 let recordInboundMessage: typeof import("../../src/features/conversations/server/service").recordInboundMessage;
+let resolveCanonicalRecipientPhone: typeof import("../../src/features/conversations/server/service").resolveCanonicalRecipientPhone;
 let sendManualMessageAction: typeof import("../../src/features/conversations/server/actions").sendManualMessageAction;
 
 let studioId: string;
@@ -108,6 +109,7 @@ beforeAll(async () => {
   getOrCreateClientConversation = convService.getOrCreateClientConversation;
   sendManualMessage = convService.sendManualMessage;
   recordInboundMessage = convService.recordInboundMessage;
+  resolveCanonicalRecipientPhone = convService.resolveCanonicalRecipientPhone;
   sendManualMessageAction = convActions.sendManualMessageAction;
 
   // 1. Studio
@@ -683,5 +685,273 @@ describe("Manual WhatsApp Outbound Messaging from CRM Inbox", () => {
     expect(res.contacts).toEqual([]);
 
     vi.unstubAllGlobals();
+  });
+
+  it("13. Resolves Italian phone formats accurately and rejects invalid/placeholder strings", () => {
+    // 1. Meta WhatsApp webhook format (numeric without +)
+    expect(resolveCanonicalRecipientPhone("393331234567")).toBe("+393331234567");
+    expect(resolveCanonicalRecipientPhone("390612345678")).toBe("+390612345678"); // Rome landline
+    expect(resolveCanonicalRecipientPhone("390212345678")).toBe("+390212345678"); // Milan landline
+    expect(resolveCanonicalRecipientPhone("390669812345")).toBe("+390669812345"); // Vatican landline
+
+    // 2. Canonical E.164 format with +
+    expect(resolveCanonicalRecipientPhone("+393331234567")).toBe("+393331234567");
+    expect(resolveCanonicalRecipientPhone("+39 333 123 4567")).toBe("+393331234567");
+    expect(resolveCanonicalRecipientPhone("+39 06 1234 5678")).toBe("+390612345678");
+
+    // 3. International 00 prefix
+    expect(resolveCanonicalRecipientPhone("00393331234567")).toBe("+393331234567");
+    expect(resolveCanonicalRecipientPhone("0039 333 1234567")).toBe("+393331234567");
+
+    // 4. Other valid international numbers
+    expect(resolveCanonicalRecipientPhone("79991234567")).toBe("+79991234567");
+    expect(resolveCanonicalRecipientPhone("+7 999 123-45-67")).toBe("+79991234567");
+    expect(resolveCanonicalRecipientPhone("12025550101")).toBe("+12025550101");
+
+    // 5. Placeholders and invalid formats (must return null)
+    expect(resolveCanonicalRecipientPhone("0000000000")).toBeNull();
+    expect(resolveCanonicalRecipientPhone("+00000000000")).toBeNull();
+    expect(resolveCanonicalRecipientPhone("11111111111")).toBeNull();
+    expect(resolveCanonicalRecipientPhone("+11111111111")).toBeNull();
+    expect(resolveCanonicalRecipientPhone("1234567890")).toBeNull();
+    expect(resolveCanonicalRecipientPhone("")).toBeNull();
+    expect(resolveCanonicalRecipientPhone("   ")).toBeNull();
+    expect(resolveCanonicalRecipientPhone(null)).toBeNull();
+    expect(resolveCanonicalRecipientPhone(undefined)).toBeNull();
+    expect(resolveCanonicalRecipientPhone("call +393331234567")).toBeNull();
+    expect(resolveCanonicalRecipientPhone("invalid_phone")).toBeNull();
+  });
+
+  it("14. End-to-end: Authenticated Meta webhook sender (from: '393331234567') maps directly to outbound recipient", async () => {
+    // Client created with Meta webhook format (no plus sign in msg.from)
+    const [metaClient] = await db
+      .insert(s.clients)
+      .values({
+        studioId,
+        firstName: "Giulia",
+        lastName: "Rossi",
+        fullName: "Giulia Rossi",
+        phone: "+393401234567",
+        whatsapp: "+393401234567",
+        clientStatus: "new_lead",
+      })
+      .returning();
+
+    const conv = await getOrCreateClientConversation(db, { studioId, userId: staffUserId }, metaClient.id);
+
+    // Ingest inbound message with raw Meta webhook payload (from: "393401234567" without plus)
+    const inboundTime = new Date(Date.now() - 2 * 60 * 1000);
+    await recordInboundMessage(db, {
+      studioId,
+      clientId: metaClient.id,
+      conversationId: conv.id,
+      channel: "WHATSAPP",
+      body: "Buongiorno, vorrei informazioni per il trucco permanente sopracciglia.",
+      providerMessageId: `wamid.HBgLMzkzNDAxMjM0NTY3FQIAERgSQTA5RjQ1NkE3MkEyNDAwOTk3AA==`,
+      sentAt: inboundTime,
+      providerMetadata: {
+        from: "393401234567",
+        id: "wamid.HBgLMzkzNDAxMjM0NTY3FQIAERgSQTA5RjQ1NkE3MkEyNDAwOTk3AA==",
+        timestamp: "1732000000",
+        type: "text",
+        text: { body: "Buongiorno, vorrei informazioni per il trucco permanente sopracciglia." },
+      },
+    });
+
+    const res = await sendManualMessage(
+      db,
+      { studioId, userId: staffUserId },
+      {
+        clientId: metaClient.id,
+        conversationId: conv.id,
+        channel: "WHATSAPP",
+        body: "Buongiorno Giulia! Il trattamento PMU sopracciglia viene personalizzato in base alla fisionomia.",
+      }
+    );
+
+    expect(res.message).toBeDefined();
+    expect(res.message.channel).toBe("WHATSAPP");
+    expect(res.message.direction).toBe("OUTBOUND");
+    expect(res.message.providerMessageId).toMatch(/^wamid\.outbound\.text\./);
+    expect(res.message.providerMetadata).toMatchObject({
+      recipientPhone: "+393401234567",
+      sentViaApi: true,
+      deliveryStatus: "sent",
+    });
+
+    expect(mockClient.sentTexts.length).toBe(1);
+    expect(mockClient.sentTexts[0].to).toBe("+393401234567");
+    expect(mockClient.sentTexts[0].text).toContain("Buongiorno Giulia!");
+  });
+
+  it("15. Prevents outbound message dispatch to merged or soft-deleted client records", async () => {
+    const [targetClient] = await db
+      .insert(s.clients)
+      .values({
+        studioId,
+        firstName: "Master",
+        fullName: "Master Record",
+        phone: "+393339998877",
+        whatsapp: "+393339998877",
+        clientStatus: "new_lead",
+      })
+      .returning();
+
+    const [mergedClient] = await db
+      .insert(s.clients)
+      .values({
+        studioId,
+        firstName: "Duplicate",
+        fullName: "Duplicate Record",
+        phone: "+393339998877",
+        whatsapp: "+393339998877",
+        clientStatus: "new_lead",
+        mergedIntoId: targetClient.id,
+        deletedAt: new Date(),
+      })
+      .returning();
+
+    await expect(
+      sendManualMessage(
+        db,
+        { studioId, userId: staffUserId },
+        {
+          clientId: mergedClient.id,
+          channel: "WHATSAPP",
+          body: "Messaggio a cliente unito",
+        }
+      )
+    ).rejects.toThrow(/Client not found in this studio|Client has been merged/);
+  });
+
+  it("16. Enforces strict studio isolation on WhatsApp outbound messaging", async () => {
+    // Create another studio
+    const [otherStudio] = await db
+      .insert(s.studios)
+      .values([
+        {
+          ...studioFixture(),
+          name: "Other Studio Milan",
+          slug: `other-studio-${randomUUID()}`,
+        },
+      ])
+      .returning();
+
+    const [otherClient] = await db
+      .insert(s.clients)
+      .values({
+        studioId: otherStudio.id,
+        firstName: "Milano",
+        fullName: "Milano Client",
+        phone: "+393337776655",
+        whatsapp: "+393337776655",
+        clientStatus: "new_lead",
+      })
+      .returning();
+
+    await expect(
+      sendManualMessage(
+        db,
+        { studioId, userId: staffUserId }, // Attempting to access otherStudio client from current studio context
+        {
+          clientId: otherClient.id,
+          channel: "WHATSAPP",
+          body: "Messaggio cross-studio",
+        }
+      )
+    ).rejects.toThrow("Client not found in this studio");
+  });
+
+  it("17. Differentiates genuine MANUAL internal notes from WHATSAPP outbound delivery", async () => {
+    const [testClient] = await db
+      .insert(s.clients)
+      .values({
+        studioId,
+        firstName: "Elena",
+        fullName: "Elena Manual Test",
+        phone: "+393331112233",
+        whatsapp: "+393331112233",
+        clientStatus: "new_lead",
+      })
+      .returning();
+
+    const conv = await getOrCreateClientConversation(db, { studioId, userId: staffUserId }, testClient.id);
+
+    // Initial outbound send in MANUAL mode
+    const res = await sendManualMessage(
+      db,
+      { studioId, userId: staffUserId },
+      {
+        clientId: testClient.id,
+        conversationId: conv.id,
+        channel: "MANUAL",
+        body: "Заметка оператора во внутренней хронологии CRM",
+      }
+    );
+
+    expect(res.message).toBeDefined();
+    expect(res.message.channel).toBe("MANUAL");
+    expect(res.message.direction).toBe("OUTBOUND");
+    expect(res.message.providerMessageId).toBeNull();
+    expect(res.message.providerMetadata).toBeNull();
+    // No external WhatsApp client call was made
+    expect(mockClient.sentTexts.filter((t) => t.text.includes("Заметка оператора")).length).toBe(0);
+  });
+
+  it("18. Correctly captures failed WhatsApp sends with sanitized error metadata and sentViaApi=false", async () => {
+    const [testClient] = await db
+      .insert(s.clients)
+      .values({
+        studioId,
+        firstName: "Marco",
+        fullName: "Marco Error Test",
+        phone: "+393334445566",
+        whatsapp: "+393334445566",
+        clientStatus: "new_lead",
+      })
+      .returning();
+
+    const conv = await getOrCreateClientConversation(db, { studioId, userId: staffUserId }, testClient.id);
+
+    // Ingest inbound message within 24h window
+    await recordInboundMessage(db, {
+      studioId,
+      clientId: testClient.id,
+      conversationId: conv.id,
+      channel: "WHATSAPP",
+      body: "Buongiorno",
+      providerMessageId: `wamid.HBgL.${randomUUID()}`,
+      sentAt: new Date(Date.now() - 5 * 60 * 1000),
+      providerMetadata: { from: "393334445566" },
+    });
+
+    // Make mock client fail with Meta rate limit error 80007
+    mockClient.shouldFail = true;
+    mockClient.failError = new WhatsAppApiError(
+      "Meta WhatsApp Rate Limit Exceeded",
+      429,
+      { code: 80007 }
+    );
+
+    const res = await sendManualMessage(
+      db,
+      { studioId, userId: staffUserId },
+      {
+        clientId: testClient.id,
+        conversationId: conv.id,
+        channel: "WHATSAPP",
+        body: "Messaggio soggetto a errore Meta",
+      }
+    );
+
+    mockClient.shouldFail = false;
+
+    expect(res.message).toBeDefined();
+    expect(res.message.channel).toBe("WHATSAPP");
+    expect(res.message.providerMessageId).toBeNull();
+    expect((res.message.providerMetadata as any)?.sentViaApi).toBe(false);
+    expect((res.message.providerMetadata as any)?.deliveryStatus).toBe("failed");
+    expect((res.message.providerMetadata as any)?.sendError).toContain("Rate Limit Exceeded");
+    expect((res.message.providerMetadata as any)?.errorCode).toBe("80007");
   });
 });

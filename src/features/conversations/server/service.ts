@@ -54,13 +54,44 @@ export type ConversationContext = {
   userId: string;
 };
 
-function isPlaceholderPhone(phone: string): boolean {
+export function isPlaceholderPhone(phone: string): boolean {
   const digits = phone.replace(/\D/g, "");
   if (digits.length < 7 || digits.length > 15) return true;
   if (/^0+$/.test(digits)) return true;
   if (/^(\d)\1+$/.test(digits)) return true;
   if (/^1234567\d*$/.test(digits)) return true;
   return false;
+}
+
+/**
+ * Resolves raw or webhook-provided phone string into canonical E.164 (+39...)
+ * Supports:
+ * - Full E.164 with + (+393331234567)
+ * - Meta WhatsApp Cloud API digits-only webhook payload format (393331234567)
+ * - International 00 prefix (00393331234567)
+ * - Formatted strings (+39 333 123 4567)
+ * Rejects placeholder, invalid, or local-only incomplete strings.
+ */
+export function resolveCanonicalRecipientPhone(rawPhone: unknown): string | null {
+  if (!rawPhone || typeof rawPhone !== "string") return null;
+  const trimmed = rawPhone.trim();
+  if (!trimmed || trimmed.length > 200) return null;
+
+  // 1. Check if direct canonical phone (with + or 00)
+  const direct = canonicalPhone(trimmed);
+  if (direct && !isPlaceholderPhone(direct)) {
+    return direct;
+  }
+
+  // 2. If no leading + or 00 prefix, try prepending + for numeric international strings (e.g. Meta webhook from / wa_id)
+  if (!trimmed.startsWith("+") && !trimmed.startsWith("00")) {
+    const prefixed = canonicalPhone(`+${trimmed}`);
+    if (prefixed && !isPlaceholderPhone(prefixed)) {
+      return prefixed;
+    }
+  }
+
+  return null;
 }
 
 async function executeInTransaction<T>(
@@ -392,19 +423,39 @@ export async function sendManualMessage(
       .where(
         and(
           eq(clients.id, parsed.clientId),
-          eq(clients.studioId, context.studioId)
+          eq(clients.studioId, context.studioId),
+          isNull(clients.deletedAt),
+          isNull(clients.mergedIntoId)
         )
       );
 
-    const rawRecipient =
-      (lastInboundWa?.providerMetadata as { from?: string; senderPhone?: string } | null)?.from ||
-      (lastInboundWa?.providerMetadata as { senderPhone?: string } | null)?.senderPhone ||
-      clientRecord?.whatsapp ||
-      clientRecord?.phone;
+    const inboundMeta = lastInboundWa?.providerMetadata as {
+      from?: string;
+      senderPhone?: string;
+      fromPhone?: string;
+      wa_id?: string;
+      recipientPhone?: string;
+    } | null;
 
-    const recipientPhone = canonicalPhone(rawRecipient);
+    const candidates = [
+      inboundMeta?.from,
+      inboundMeta?.wa_id,
+      inboundMeta?.senderPhone,
+      inboundMeta?.fromPhone,
+      clientRecord?.whatsapp,
+      clientRecord?.phone,
+    ];
 
-    if (!recipientPhone || isPlaceholderPhone(recipientPhone)) {
+    let recipientPhone: string | null = null;
+    for (const cand of candidates) {
+      const resolved = resolveCanonicalRecipientPhone(cand);
+      if (resolved) {
+        recipientPhone = resolved;
+        break;
+      }
+    }
+
+    if (!recipientPhone) {
       providerMessageId = null;
       providerMetadata = {
         recipientPhone: null,

@@ -12,6 +12,9 @@ import {
   Unlock,
   Clock,
   Info,
+  Check,
+  CheckCheck,
+  AlertCircle,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
@@ -56,6 +59,7 @@ interface ConversationDetailProps {
   };
   messages: ConversationMessageRecord[];
   staffMembers: StaffMember[];
+  activeChannel?: MessageChannel;
   onSendMessage: (body: string) => Promise<void>;
   onMarkRead: () => Promise<void>;
   onAssign: (userId: string | null) => Promise<void>;
@@ -67,6 +71,7 @@ export function ConversationDetail({
   conversation,
   messages,
   staffMembers,
+  activeChannel = "MANUAL",
   onSendMessage,
   onMarkRead,
   onAssign,
@@ -210,13 +215,39 @@ export function ConversationDetail({
         </div>
       </div>
 
-      {/* Manual message mode banner (Section 23) */}
-      <div className="bg-amber-500/10 border-b border-amber-500/20 px-4 py-1.5 text-[11px] text-amber-800 dark:text-amber-300 flex items-center gap-2">
-        <Info className="h-3.5 w-3.5 shrink-0" />
-        <span>
-          Режим ручной записи: сообщения сохраняются во внутренней хронологии CRM без внешней отправки через провайдеров.
-        </span>
-      </div>
+      {/* Active message mode banner */}
+      {activeChannel === "WHATSAPP" ? (
+        <div className="bg-emerald-500/10 border-b border-emerald-500/20 px-4 py-1.5 text-[11px] text-emerald-800 dark:text-emerald-300 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Badge variant="outline" className="text-emerald-600 border-emerald-300 bg-emerald-50 text-[10px] px-1.5 py-0 font-medium">WhatsApp</Badge>
+            <span>Канал WhatsApp: сообщения отправляются клиенту напрямую через Meta Cloud API.</span>
+          </div>
+        </div>
+      ) : activeChannel === "INSTAGRAM" ? (
+        <div className="bg-pink-500/10 border-b border-pink-500/20 px-4 py-1.5 text-[11px] text-pink-800 dark:text-pink-300 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Badge variant="outline" className="text-pink-600 border-pink-300 bg-pink-50 text-[10px] px-1.5 py-0 font-medium">Instagram</Badge>
+            <span>Канал Instagram Direct: сообщения отправляются клиенту напрямую через Meta Graph API.</span>
+          </div>
+        </div>
+      ) : activeChannel === "SMS" ? (
+        <div className="bg-blue-500/10 border-b border-blue-500/20 px-4 py-1.5 text-[11px] text-blue-800 dark:text-blue-300 flex items-center gap-2">
+          <Badge variant="outline" className="text-blue-600 border-blue-300 bg-blue-50 text-[10px] px-1.5 py-0 font-medium">SMS</Badge>
+          <span>Канал SMS: отправка сообщений клиенту через SMS-шлюз.</span>
+        </div>
+      ) : activeChannel === "EMAIL" ? (
+        <div className="bg-purple-500/10 border-b border-purple-500/20 px-4 py-1.5 text-[11px] text-purple-800 dark:text-purple-300 flex items-center gap-2">
+          <Badge variant="outline" className="text-purple-600 border-purple-300 bg-purple-50 text-[10px] px-1.5 py-0 font-medium">Email</Badge>
+          <span>Канал Email: отправка сообщений на электронную почту клиента.</span>
+        </div>
+      ) : (
+        <div className="bg-amber-500/10 border-b border-amber-500/20 px-4 py-1.5 text-[11px] text-amber-800 dark:text-amber-300 flex items-center gap-2">
+          <Info className="h-3.5 w-3.5 shrink-0" />
+          <span>
+            Режим ручной записи: сообщения сохраняются во внутренней хронологии CRM без внешней отправки через провайдеров.
+          </span>
+        </div>
+      )}
 
       {/* Message Timeline */}
       <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-muted/10">
@@ -231,6 +262,90 @@ export function ConversationDetail({
         ) : (
           messages.map((msg) => {
             const isOutbound = msg.direction === "OUTBOUND";
+            const meta = msg.providerMetadata as {
+              deliveryStatus?: "sent" | "delivered" | "read" | "failed" | "pending";
+              sentViaApi?: boolean;
+              sendError?: string;
+              recipientPhone?: string | null;
+              errorCode?: string;
+            } | null;
+
+            const isFailed =
+              isOutbound &&
+              (meta?.deliveryStatus === "failed" || (meta?.sentViaApi === false && msg.channel !== "MANUAL"));
+            const isRead = isOutbound && meta?.deliveryStatus === "read";
+            const isDelivered = isOutbound && meta?.deliveryStatus === "delivered";
+            const isSent =
+              isOutbound &&
+              (meta?.deliveryStatus === "sent" || (meta?.sentViaApi === true && Boolean(msg.providerMessageId)));
+
+            const renderDeliveryStatus = () => {
+              if (!isOutbound) return null;
+              if (msg.channel === "MANUAL") {
+                return (
+                  <span
+                    className="text-[10px] text-muted-foreground flex items-center gap-0.5"
+                    title="Сохранено в CRM как внутренняя заметка"
+                  >
+                    <Info className="h-3 w-3" />
+                    CRM
+                  </span>
+                );
+              }
+              if (isFailed) {
+                return (
+                  <span
+                    className="text-[10px] text-destructive font-medium flex items-center gap-0.5"
+                    title={meta?.sendError || "Ошибка отправки через провайдера"}
+                  >
+                    <AlertCircle className="h-3 w-3" />
+                    Не доставлено
+                  </span>
+                );
+              }
+              if (isRead) {
+                return (
+                  <span
+                    className="text-[10px] text-sky-600 dark:text-sky-400 font-medium flex items-center gap-0.5"
+                    title="Прочитано клиентом"
+                  >
+                    <CheckCheck className="h-3 w-3" />
+                    Прочитано
+                  </span>
+                );
+              }
+              if (isDelivered) {
+                return (
+                  <span
+                    className="text-[10px] text-emerald-600 dark:text-emerald-400 font-medium flex items-center gap-0.5"
+                    title="Доставлено на устройство"
+                  >
+                    <CheckCheck className="h-3 w-3" />
+                    Доставлено
+                  </span>
+                );
+              }
+              if (isSent) {
+                return (
+                  <span
+                    className="text-[10px] text-muted-foreground flex items-center gap-0.5"
+                    title="Отправлено (принято Meta)"
+                  >
+                    <Check className="h-3 w-3" />
+                    Отправлено
+                  </span>
+                );
+              }
+              return (
+                <span
+                  className="text-[10px] text-muted-foreground flex items-center gap-0.5"
+                  title="Ожидание подтверждения"
+                >
+                  <Clock className="h-3 w-3" />
+                  Ожидание
+                </span>
+              );
+            };
 
             return (
               <div
@@ -240,7 +355,9 @@ export function ConversationDetail({
                 <div
                   className={`max-w-[80%] rounded-lg p-3 shadow-xs space-y-1 ${
                     isOutbound
-                      ? "bg-primary/10 text-foreground border border-primary/20 rounded-br-xs"
+                      ? isFailed
+                        ? "bg-destructive/10 text-foreground border border-destructive/30 rounded-br-xs"
+                        : "bg-primary/10 text-foreground border border-primary/20 rounded-br-xs"
                       : "bg-card text-card-foreground border rounded-bl-xs"
                   }`}
                 >
@@ -250,6 +367,7 @@ export function ConversationDetail({
                     </span>
                     <div className="flex items-center gap-1.5">
                       {getChannelBadge(msg.channel)}
+                      {renderDeliveryStatus()}
                       <span>
                         {format(new Date(msg.sentAt), "d MMM, HH:mm", { locale: ru })}
                       </span>
@@ -259,6 +377,15 @@ export function ConversationDetail({
                   <p className="text-sm whitespace-pre-wrap break-words leading-relaxed text-foreground">
                     {msg.body}
                   </p>
+
+                  {isFailed && (
+                    <div className="mt-1.5 text-[11px] text-destructive bg-destructive/10 border border-destructive/20 rounded px-2 py-1 flex items-start gap-1.5">
+                      <AlertCircle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                      <span className="break-words">
+                        {meta?.sendError || "Провайдер отклонил отправку сообщения."}
+                      </span>
+                    </div>
+                  )}
                 </div>
               </div>
             );
@@ -300,7 +427,19 @@ export function ConversationDetail({
               className="gap-1.5"
             >
               <Send className="h-3.5 w-3.5" />
-              <span>{isSending ? "Запись..." : "Записать сообщение"}</span>
+              <span>
+                {isSending
+                  ? activeChannel === "WHATSAPP"
+                    ? "Отправка в WhatsApp..."
+                    : activeChannel === "INSTAGRAM"
+                    ? "Отправка в Instagram..."
+                    : "Запись..."
+                  : activeChannel === "WHATSAPP"
+                  ? "Отправить в WhatsApp"
+                  : activeChannel === "INSTAGRAM"
+                  ? "Отправить в Instagram"
+                  : "Записать сообщение"}
+              </span>
             </Button>
           </div>
         </form>
