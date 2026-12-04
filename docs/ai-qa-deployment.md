@@ -1,0 +1,9 @@
+# Russian AI QA preview deployment prerequisites
+
+The internal `/ai-qa` preview is not a customer-facing assistant. Both feature flags default to disabled. Set `AI_RU_QA_ENABLED=true` to enable it; Vercel Production additionally requires `AI_RU_QA_PRODUCTION_ENABLED=true`. These server-side flags must never be exposed as `NEXT_PUBLIC` variables. Outside Vercel, `VERCEL_ENV` must be set correctly for the deployment; an unset value does not activate the production-specific gate.
+
+The server requires `OPENAI_API_KEY` and uses `OPENAI_MODEL` if configured (otherwise `gpt-4o-mini`) with the OpenAI endpoint. An authenticated active studio member must have `AI_USE` and the `OWNER` or `ADMIN` role. Every action repeats authorization. Use synthetic data only: submitted text is transmitted to OpenAI, and input filters cannot guarantee that it contains no personal data.
+
+Before any production enablement, independently verify the deployment's database target and a recoverable backup, review and apply the pending `0042_qa_persistence` migration through the approved migration workflow, and validate access and behavior using synthetic data. This document does not authorize migration, enabling flags, deployment, or autonomous messaging. The WhatsApp tenant-routing issue remains unresolved.
+
+No studio knowledge is currently trusted in this preview. Its keyword-based output checks are incomplete and may reject benign answers or miss unsafe claims; human review and controlled live OpenAI and browser acceptance are still required. QA sessions use separate tables, and reset affects the current user's latest session in the active studio; there is no session selector. The feature has not been verified end-to-end in production.

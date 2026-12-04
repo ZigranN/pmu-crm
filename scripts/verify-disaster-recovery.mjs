@@ -75,12 +75,12 @@ export async function runDisasterRecoveryRehearsal() {
     sourceClient = postgres(sourceDbUrl, { max: 4 });
     const sourceDb = drizzle(sourceClient);
 
-    // 2. Run migrations through current head (0039)
-    console.log(`[STEP 2/10] Running migrations to baseline head (0039)...`);
+    // 2. Run migrations through current head (0041)
+    console.log(`[STEP 2/10] Running migrations to baseline head (0041)...`);
     await migrate(sourceDb, { migrationsFolder });
 
     const migrationRows = await sourceClient`SELECT id, hash, created_at FROM drizzle."__drizzle_migrations" ORDER BY id ASC`;
-    assert.ok(migrationRows.length >= 40, `Expected at least 40 migrations, found ${migrationRows.length}`);
+    assert.ok(migrationRows.length >= 42, `Expected at least 42 migrations, found ${migrationRows.length}`);
     console.log(`[MIGRATION_OK] Applied ${migrationRows.length} migrations.`);
 
     // 3. Seed representative authoritative records
@@ -112,6 +112,8 @@ export async function runDisasterRecoveryRehearsal() {
     const completedJobId = randomUUID();
     const aiRunId = randomUUID();
     const privacyRequestId = randomUUID();
+    const aiSettingsId = randomUUID();
+    const kbId = randomUUID();
 
     // Studio
     await sourceClient`
@@ -271,10 +273,32 @@ export async function runDisasterRecoveryRehearsal() {
       )
     `;
 
+    // Studio AI Settings (Migration 0041)
+    await sourceClient`
+      INSERT INTO studio_ai_settings (
+        id, studio_id, auto_reply_enabled, emergency_kill_switch, default_mode, italian_strict_validation, allowed_quote_services
+      )
+      VALUES (
+        ${aiSettingsId}, ${studioId}, true, false, 'AUTO', true, '["brows", "lips"]'::jsonb
+      )
+    `;
+
+    // Studio Knowledge Base (Migration 0041)
+    await sourceClient`
+      INSERT INTO studio_knowledge_base (
+        id, studio_id, category, title, content_it, keywords, is_approved, version
+      )
+      VALUES (
+        ${kbId}, ${studioId}, 'brows', 'Preparazione Trattamento Sopracciglia',
+        'Evitare caffeina e alcol nelle 24 ore precedenti alla seduta.',
+        '["caffeina", "alcol", "preparazione"]'::jsonb, true, 1
+      )
+    `;
+
     // Conversation & Message
     await sourceClient`
-      INSERT INTO conversations (id, studio_id, client_id, cycle_id, status)
-      VALUES (${conversationId}, ${studioId}, ${clientId}, ${cycleId}, 'OPEN')
+      INSERT INTO conversations (id, studio_id, client_id, cycle_id, status, auto_reply_mode)
+      VALUES (${conversationId}, ${studioId}, ${clientId}, ${cycleId}, 'OPEN', 'AUTO')
     `;
 
     await sourceClient`
@@ -517,6 +541,8 @@ export async function runDisasterRecoveryRehearsal() {
     const [aiRunsCount] = await recoveryClient`SELECT count(*)::int as count FROM ai_runs`;
     const [privacyRequestsCount] = await recoveryClient`SELECT count(*)::int as count FROM privacy_requests`;
     const [auditLogsCount] = await recoveryClient`SELECT count(*)::int as count FROM audit_logs`;
+    const [aiSettingsCount] = await recoveryClient`SELECT count(*)::int as count FROM studio_ai_settings`;
+    const [kbCount] = await recoveryClient`SELECT count(*)::int as count FROM studio_knowledge_base`;
 
     assert.strictEqual(studiosCount.count, 1, "Studios preserved");
     assert.strictEqual(membersCount.count, 1, "Studio members preserved");
@@ -536,6 +562,8 @@ export async function runDisasterRecoveryRehearsal() {
     assert.strictEqual(aiRunsCount.count, 1, "AI runs preserved");
     assert.strictEqual(privacyRequestsCount.count, 1, "Privacy requests preserved");
     assert.strictEqual(auditLogsCount.count, 1, "Audit logs preserved");
+    assert.strictEqual(aiSettingsCount.count, 1, "Studio AI settings preserved");
+    assert.strictEqual(kbCount.count, 1, "Studio knowledge base entries preserved");
 
     // Specific authoritative integrity checks
     // 1. Signed Consent SHA-256 match
@@ -568,6 +596,29 @@ export async function runDisasterRecoveryRehearsal() {
       SELECT encrypted_access_token, encrypted_refresh_token FROM google_calendar_connections WHERE id = ${googleConnId}
     `;
     assert.ok(restoredGoogleAcc.encrypted_access_token.startsWith("enc:v1:"), "Encrypted token format preserved");
+
+    // 4. Studio AI Settings & Knowledge Base verification (Migration 0041)
+    const [restoredAiSettings] = await recoveryClient`
+      SELECT auto_reply_enabled, emergency_kill_switch, default_mode, italian_strict_validation
+      FROM studio_ai_settings WHERE id = ${aiSettingsId}
+    `;
+    assert.ok(restoredAiSettings, "AI Settings preserved");
+    assert.strictEqual(restoredAiSettings.auto_reply_enabled, true);
+    assert.strictEqual(restoredAiSettings.emergency_kill_switch, false);
+    assert.strictEqual(restoredAiSettings.default_mode, "AUTO");
+    assert.strictEqual(restoredAiSettings.italian_strict_validation, true);
+
+    const [restoredKb] = await recoveryClient`
+      SELECT category, title, content_it, is_approved, version FROM studio_knowledge_base WHERE id = ${kbId}
+    `;
+    assert.ok(restoredKb, "Knowledge Base record preserved");
+    assert.strictEqual(restoredKb.category, "brows");
+    assert.strictEqual(restoredKb.is_approved, true);
+
+    const [restoredConv] = await recoveryClient`
+      SELECT auto_reply_mode FROM conversations WHERE id = ${conversationId}
+    `;
+    assert.strictEqual(restoredConv.auto_reply_mode, "AUTO");
 
     // 10. Worker crash recovery and outbox reclamation
     console.log(`[STEP 10/10] Verifying worker crash reclamation & outbox semantics on restored DB...`);
@@ -688,6 +739,7 @@ export async function runDisasterRecoveryRehearsal() {
       migrationHead: migrationRows[migrationRows.length - 1]?.hash || "0041_fast_jetstream",
       recordsPreserved: {
         studios: studiosCount.count,
+        members: membersCount.count,
         clients: clientsCount.count,
         cycles: cyclesCount.count,
         consents: consentsCount.count,
@@ -695,10 +747,16 @@ export async function runDisasterRecoveryRehearsal() {
         appointments: apptsCount.count,
         procedureSessions: sessionsCount.count,
         payments: paymentsCount.count,
+        transactions: transactionsCount.count,
         conversations: conversationsCount.count,
+        messages: messagesCount.count,
+        googleConnections: googleConnectionsCount.count,
         googleMappings: googleMappingsCount.count,
         outboxJobs: outboxJobsCount.count,
         privacyRequests: privacyRequestsCount.count,
+        auditLogs: auditLogsCount.count,
+        studioAiSettings: aiSettingsCount.count,
+        studioKnowledgeBase: kbCount.count,
       },
       mediaIntegrity: {
         manifestItems: mediaBackupMetadata.totalRecords,

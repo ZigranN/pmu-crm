@@ -2846,3 +2846,42 @@ export const studioAiSettings = pgTable(
     ),
   })
 );
+
+export const qaSessions = pgTable(
+  "qa_sessions",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    studioId: uuid("studio_id").notNull().references(() => studios.id, { onDelete: "cascade" }),
+    ownerUserId: text("owner_user_id").notNull().references(() => user.id, { onDelete: "cascade" }),
+    syntheticProfile: jsonb("synthetic_profile").$type<Record<string, unknown>>().default({}).notNull(),
+    structuredMemory: jsonb("structured_memory").$type<Record<string, unknown>>().default({}).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => ({
+    identity: uniqueIndex("qa_sessions_id_studio_owner_unique").on(table.id, table.studioId, table.ownerUserId),
+    ownerIdx: index("qa_sessions_studio_owner_idx").on(table.studioId, table.ownerUserId, table.createdAt),
+    profileCheck: check("qa_sessions_profile_object_check", sql`jsonb_typeof(${table.syntheticProfile}) = 'object'`),
+    memoryCheck: check("qa_sessions_memory_object_check", sql`jsonb_typeof(${table.structuredMemory}) = 'object'`),
+  })
+);
+
+export const qaMessages = pgTable(
+  "qa_messages",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    sessionId: uuid("session_id").notNull(),
+    studioId: uuid("studio_id").notNull(),
+    ownerUserId: text("owner_user_id").notNull(),
+    sequence: integer("sequence").notNull(),
+    role: text("role").$type<"user" | "assistant">().notNull(),
+    content: text("content").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => ({
+    sessionFk: foreignKey({ name: "qa_messages_session_scope_fk", columns: [table.sessionId, table.studioId, table.ownerUserId], foreignColumns: [qaSessions.id, qaSessions.studioId, qaSessions.ownerUserId] }).onDelete("cascade"),
+    sequenceUnique: uniqueIndex("qa_messages_session_sequence_unique").on(table.sessionId, table.sequence),
+    sequenceCheck: check("qa_messages_sequence_check", sql`${table.sequence} > 0`),
+    roleCheck: check("qa_messages_role_check", sql`${table.role} in ('user', 'assistant')`),
+  })
+);

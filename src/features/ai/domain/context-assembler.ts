@@ -59,6 +59,42 @@ export class ContextRedactor {
   }
 }
 
+export interface ReceptionistContextData {
+  studioName?: string;
+  clientName?: string;
+  inboundSenderName?: string;
+  channel?: ReceptionistReplyPromptInput["channel"];
+  messages: Array<{
+    direction: "INBOUND" | "OUTBOUND";
+    body: string | null;
+    sentAt: Date | string | null;
+  }>;
+  isOngoingConversation?: boolean;
+  conversationSummary?: string;
+  customerContext?: ReceptionistReplyPromptInput["customerContext"];
+  knowledgeBaseSnippets: ReceptionistReplyPromptInput["knowledgeBaseSnippets"];
+  allowedQuoteServices?: string[];
+}
+
+export function assembleReceptionistPromptInput(data: ReceptionistContextData): ReceptionistReplyPromptInput {
+  return {
+    studioName: data.studioName,
+    clientName: data.clientName,
+    channel: data.channel,
+    isOngoingConversation: data.isOngoingConversation ?? (data.messages.length > 1 || data.messages.some((m) => m.direction === "OUTBOUND")),
+    conversationSummary: data.conversationSummary,
+    recentMessages: data.messages.map((m) => ({
+      direction: m.direction,
+      senderName: m.direction === "INBOUND" ? data.inboundSenderName || data.clientName || "Cliente" : "Staff Studio",
+      body: ContextRedactor.redactSensitivePatterns(m.body || ""),
+      sentAt: m.sentAt ? new Date(m.sentAt).toISOString() : "unknown",
+    })),
+    knowledgeBaseSnippets: data.knowledgeBaseSnippets.map((kb) => ({ category: kb.category, title: kb.title, contentIt: kb.contentIt })),
+    customerContext: data.customerContext,
+    allowedQuoteServices: data.allowedQuoteServices,
+  };
+}
+
 export async function assembleClientSummaryContext(
   dbInstance: any,
   studioId: string,
@@ -390,12 +426,6 @@ export async function assembleReceptionistContext(
     }
   }
 
-  const formattedRecentMessages = recentSlice.map((m: any) => ({
-    direction: m.direction as "INBOUND" | "OUTBOUND",
-    senderName: m.direction === "INBOUND" ? client.fullName || "Cliente" : "Staff Studio",
-    body: ContextRedactor.redactSensitivePatterns(m.body || ""),
-    sentAt: m.sentAt ? new Date(m.sentAt).toISOString() : "unknown",
-  }));
 
   // Ongoing check: True if there is more than 1 message or at least 1 outbound message already sent
   const hasOutbound = rawMsgs.some((m: any) => m.direction === "OUTBOUND");
@@ -452,13 +482,14 @@ export async function assembleReceptionistContext(
     dbInstance
   );
 
-  return {
+  return assembleReceptionistPromptInput({
     studioName,
     clientName: client.fullName || client.firstName || "Cliente",
+    inboundSenderName: client.fullName || "Cliente",
     channel: activeChannel,
     isOngoingConversation,
     conversationSummary,
-    recentMessages: formattedRecentMessages,
+    messages: recentSlice,
     knowledgeBaseSnippets: knowledgeBaseSnippets.map((kb) => ({
       category: kb.category,
       title: kb.title,
@@ -478,5 +509,5 @@ export async function assembleReceptionistContext(
       clientMemoryHighlights,
     },
     allowedQuoteServices: (aiSettings.allowedQuoteServices as string[]) || [],
-  };
+  });
 }

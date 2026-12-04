@@ -24,6 +24,39 @@ const clientFields = [
   "next_contact_at", "campaign_tag", "service_tag",
 ];
 
+test("QA persistence enforces scope, ordering and cascading reset", async (t) => {
+  const engine = new PGlite();
+  t.after(() => engine.close());
+  await migrate(drizzle(engine), { migrationsFolder });
+  await engine.exec(`
+    insert into studios (id, name, slug) values
+      ('00000000-0000-0000-0000-000000000001', 'A', 'qa-a'),
+      ('00000000-0000-0000-0000-000000000002', 'B', 'qa-b');
+    insert into "user" (id, name, email, "emailVerified", "createdAt", "updatedAt") values
+      ('qa-a', 'A', 'qa-a@example.com', true, now(), now()),
+      ('qa-b', 'B', 'qa-b@example.com', true, now(), now());
+    insert into qa_sessions (id, studio_id, owner_user_id, synthetic_profile, structured_memory) values
+      ('00000000-0000-0000-0000-000000000003', '00000000-0000-0000-0000-000000000001', 'qa-a', '{"name":"Synthetic"}', '{"intent":"brows"}');
+  `);
+  const insert = (studio, owner, sequence, role = "user") => engine.query(
+    `insert into qa_messages (session_id, studio_id, owner_user_id, sequence, role, content)
+     values ('00000000-0000-0000-0000-000000000003', $1, $2, $3, $4, 'test')`,
+    [studio, owner, sequence, role],
+  );
+  const studio = "00000000-0000-0000-0000-000000000001";
+  await insert(studio, "qa-a", 2, "assistant");
+  await insert(studio, "qa-a", 1);
+  await assert.rejects(insert("00000000-0000-0000-0000-000000000002", "qa-a", 3));
+  await assert.rejects(insert(studio, "qa-b", 3));
+  await assert.rejects(insert(studio, "qa-a", 1));
+  await assert.rejects(insert(studio, "qa-a", 0));
+  await assert.rejects(insert(studio, "qa-a", 3, "system"));
+  await assert.rejects(engine.exec(`update qa_sessions set structured_memory = '[]'::jsonb`));
+  assert.deepEqual((await engine.query("select sequence from qa_messages order by sequence")).rows.map((r) => r.sequence), [1, 2]);
+  await engine.exec("delete from qa_sessions where owner_user_id = 'qa-a'");
+  assert.equal((await engine.query("select * from qa_messages")).rows.length, 0);
+});
+
 test("migration history is readable and preserves deployed SQL hashes", () => {
   const migrations = readMigrationFiles({ migrationsFolder });
   assert.ok(migrations.length >= deployedHashes.length);
