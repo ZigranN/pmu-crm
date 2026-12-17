@@ -268,6 +268,22 @@ describe("Phase 17: Privacy Lifecycle & Data Subject Requests", () => {
   });
 
   describe("2. Client Anonymization & Invariant Preservation", () => {
+    it("removes identifying names from appointment snapshots", async () => {
+      const [master] = await db.insert(s.masters).values({ studioId, displayName: "Test master" }).returning();
+      const [service] = await db.insert(s.services).values({ studioId, name: "Brows", category: "brows", procedureType: "brows" }).returning();
+      const [appointment] = await db.insert(s.appointments).values({
+        studioId, clientId: clientAId, masterId: master.id, serviceId: service.id,
+        startAt: new Date("2030-01-01T10:00:00Z"), endAt: new Date("2030-01-01T11:00:00Z"),
+        source: "whatsapp", createdById: ownerUserId, serviceSnapshot: {}, masterSnapshot: {},
+        clientSnapshot: { id: clientAId, firstName: "Maria", lastName: "Rossi", fullName: "Maria Rossi", phone: "+393331112233" },
+        priceSnapshotCents: 0, durationSnapshotMinutes: 60,
+      }).returning();
+
+      await actions.anonymizeClientAction({ clientId: clientAId, confirmClientName: "Maria Rossi", reason: "Privacy request" });
+      const [stored] = await db.select().from(s.appointments).where(eq(s.appointments.id, appointment.id));
+      expect(JSON.stringify(stored.clientSnapshot)).not.toMatch(/Maria|Rossi|393331112233/);
+    });
+
     it("anonymizes client PII while strictly preserving primary key, signed consent, and append-only ledger", async () => {
       const [beforeLedger] = await db
         .select()

@@ -242,6 +242,35 @@ export async function sendManualMessage(
   const outboundChannel = parsed.channel ?? "MANUAL";
   const correlationId = options?.correlationId || randomUUID();
 
+  if (outboundChannel !== "MANUAL") {
+    await executeInTransaction(dbExecutor, async (tx) => {
+      await lockStudioAccess(tx, context);
+      if (!(await hasPermission(tx, context.userId, context.studioId, "CONVERSATION_WRITE"))) {
+        throw new Error("Permission denied: cannot write conversation messages");
+      }
+      const scope = await resourceScope(context, tx);
+      const [client] = await tx.select({ id: clients.id }).from(clients).where(and(
+        eq(clients.id, parsed.clientId), eq(clients.studioId, context.studioId),
+        isNull(clients.deletedAt), isNull(clients.mergedIntoId), scope.client
+      ));
+      if (!client) throw new Error("Client not found in this studio");
+      if (parsed.conversationId) {
+        const [conversation] = await tx.select({ id: conversations.id }).from(conversations).where(and(
+          eq(conversations.id, parsed.conversationId), eq(conversations.studioId, context.studioId),
+          eq(conversations.clientId, parsed.clientId)
+        ));
+        if (!conversation) throw new Error("Conversation ID does not match client active thread");
+      }
+      if (parsed.cycleId) {
+        const [cycle] = await tx.select({ id: treatmentCycles.id }).from(treatmentCycles).where(and(
+          eq(treatmentCycles.id, parsed.cycleId), eq(treatmentCycles.studioId, context.studioId),
+          eq(treatmentCycles.clientId, parsed.clientId), isNull(treatmentCycles.archivedAt)
+        ));
+        if (!cycle) throw new Error("Treatment cycle does not belong to this client");
+      }
+    });
+  }
+
   let providerMessageId: string | null = null;
   let providerMetadata: Record<string, unknown> | null = null;
 

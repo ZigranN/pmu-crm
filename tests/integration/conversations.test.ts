@@ -5,6 +5,16 @@ import { createTestDatabase } from "../support/database";
 import { studioFixture } from "../fixtures/studio";
 import * as s from "@/db/schema";
 
+const outbound = vi.hoisted(() => ({ send: vi.fn(async () => ({ messages: [{ id: "test-message" }] })) }));
+vi.mock("@/features/whatsapp/server/client", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/features/whatsapp/server/client")>()),
+  getWhatsAppClient: () => ({
+    isConfigured: () => true,
+    checkServiceWindow: () => ({ isWithin24hWindow: true }),
+    sendTextMessage: outbound.send,
+  }),
+}));
+
 const session = vi.hoisted(() => ({
   id: null as string | null,
   studioId: null as string | null,
@@ -354,6 +364,31 @@ describe("Phase 10 — Canonical Conversations Subsystem", () => {
   });
 
   describe("2. Messages & Immutability", () => {
+    it("does not contact WhatsApp for a different client's cycle", async () => {
+      outbound.send.mockClear();
+      await expect(sendManualMessage(db, { studioId, userId: ownerUserId }, {
+        clientId: client1Id, cycleId: cycle2Id, channel: "WHATSAPP", body: "Synthetic test",
+      })).rejects.toThrow();
+      expect(outbound.send).not.toHaveBeenCalled();
+    });
+
+    it("does not contact WhatsApp for unauthorized actors or mismatched resources", async () => {
+      const attempts = [
+        { userId: otherStudioUserId, clientId: client1Id },
+        { userId: masterUserId, clientId: client2Id },
+        { userId: ownerUserId, clientId: clientOtherStudioId },
+        { userId: ownerUserId, clientId: client1Id, conversationId: randomUUID() },
+      ];
+      for (const attempt of attempts) {
+        outbound.send.mockClear();
+        await expect(sendManualMessage(db, { studioId, userId: attempt.userId }, {
+          clientId: attempt.clientId, conversationId: attempt.conversationId,
+          channel: "WHATSAPP", body: "Synthetic test",
+        })).rejects.toThrow();
+        expect(outbound.send).not.toHaveBeenCalled();
+      }
+    });
+
     it("6. persists manual outbound message and updates lastMessageAt", async () => {
       const res = await sendManualMessage(
         db,

@@ -113,7 +113,7 @@ export async function anonymizeClient(
   await tx
     .update(appointments)
     .set({
-      clientSnapshot: sql`jsonb_set(jsonb_set(coalesce(client_snapshot, '{}'::jsonb), '{name}', '"Anonymized Client"'), '{phone}', '"+000000000000"')`,
+      clientSnapshot: sql`jsonb_set(jsonb_set(jsonb_set(jsonb_set(jsonb_set(coalesce(client_snapshot, '{}'::jsonb), '{name}', '"Anonymized Client"'), '{firstName}', '"Anonymized"'), '{lastName}', '"Client"'), '{fullName}', '"Anonymized Client"'), '{phone}', '"+000000000000"')`,
       updatedAt: new Date(),
     })
     .where(and(eq(appointments.clientId, clientId), eq(appointments.studioId, studioId)));
