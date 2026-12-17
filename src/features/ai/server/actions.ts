@@ -4,6 +4,7 @@ import { revalidatePath } from "next/cache";
 import { db } from "@/db";
 import { requireBrowserStudioPermission } from "@/server/auth/context";
 import { PERMISSIONS } from "@/lib/permissions";
+import { normalizeRole } from "@/lib/roles";
 import {
   GenerateClientSummaryInputSchema,
   GenerateConversationSummaryInputSchema,
@@ -76,11 +77,16 @@ export async function generateReceptionistReplyAction(input: GenerateReceptionis
   const parsed = GenerateReceptionistReplyInputSchema.parse(input);
   const context = await requireBrowserStudioPermission(PERMISSIONS.AI_USE);
 
+  if (parsed.languageMode === "ru-qa" && !["OWNER", "ADMIN"].includes(normalizeRole(context.role) ?? "")) {
+    throw new Error("FORBIDDEN_RU_QA");
+  }
+
   const res = await generateReceptionistReply(
     db,
     { studioId: context.studioId, userId: context.userId },
     parsed.conversationId,
-    parsed.requestKey
+    parsed.requestKey ? `${parsed.languageMode}:${parsed.requestKey}` : undefined,
+    { languageMode: parsed.languageMode }
   );
 
   return res;

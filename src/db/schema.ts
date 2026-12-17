@@ -2072,6 +2072,7 @@ export const conversations = pgTable("conversations", {
     foreignColumns: [treatmentCycles.id, treatmentCycles.studioId],
   }).onDelete("set null"),
   identity: uniqueIndex("conversations_identity").on(table.id, table.studioId),
+  memoryIdentity: uniqueIndex("conversations_memory_identity").on(table.id, table.studioId, table.clientId),
   studioClientUnique: uniqueIndex("conversations_studio_client_unique").on(table.studioId, table.clientId),
   studioIdx: index("conversations_studio_idx").on(table.studioId),
   clientIdx: index("conversations_client_idx").on(table.clientId),
@@ -2115,12 +2116,58 @@ export const conversationMessages = pgTable("conversation_messages", {
     foreignColumns: [treatmentCycles.id, treatmentCycles.studioId],
   }).onDelete("set null"),
   identity: uniqueIndex("conversation_messages_identity").on(table.id, table.studioId),
+  memoryIdentity: uniqueIndex("conversation_messages_memory_identity").on(table.id, table.studioId, table.clientId),
   studioConversationIdx: index("conversation_messages_studio_conversation_idx").on(table.studioId, table.conversationId, table.sentAt),
   studioClientIdx: index("conversation_messages_studio_client_idx").on(table.studioId, table.clientId, table.sentAt),
   providerMessageUnique: uniqueIndex("conversation_messages_provider_id_unique").on(table.studioId, table.providerMessageId).where(sql`${table.providerMessageId} is not null`),
   directionCheck: check("conversation_messages_direction_check", sql`${table.direction} in ('INBOUND', 'OUTBOUND')`),
   channelCheck: check("conversation_messages_channel_check", sql`${table.channel} in ('MANUAL', 'WHATSAPP', 'INSTAGRAM', 'SMS', 'EMAIL')`),
   bodyCheck: check("conversation_messages_body_check", sql`length(trim(${table.body})) > 0`),
+}));
+
+export const receptionistMemories = pgTable("receptionist_memories", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  studioId: uuid("studio_id").notNull(),
+  clientId: uuid("client_id").notNull(),
+  conversationId: uuid("conversation_id"),
+  memoryType: text("memory_type").notNull(),
+  memoryKey: text("memory_key").notNull(),
+  value: jsonb("value").$type<{ text: string }>().notNull(),
+  source: text("source").notNull(),
+  status: text("status").notNull().default("unverified"),
+  confidence: integer("confidence"),
+  version: integer("version").notNull().default(1),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  verifiedAt: timestamp("verified_at", { withTimezone: true }),
+  expiresAt: timestamp("expires_at", { withTimezone: true }),
+  invalidatedAt: timestamp("invalidated_at", { withTimezone: true }),
+}, table => ({
+  clientFk: foreignKey({ name: "receptionist_memories_client_fk", columns: [table.clientId, table.studioId], foreignColumns: [clients.id, clients.studioId] }).onDelete("cascade"),
+  conversationFk: foreignKey({ name: "receptionist_memories_conversation_fk", columns: [table.conversationId, table.studioId, table.clientId], foreignColumns: [conversations.id, conversations.studioId, conversations.clientId] }).onDelete("cascade"),
+  identity: uniqueIndex("receptionist_memories_identity").on(table.id, table.studioId, table.clientId),
+  clientWide: uniqueIndex("receptionist_memories_client_fact_unique").on(table.studioId, table.clientId, table.memoryType, table.memoryKey).where(sql`${table.invalidatedAt} is null and ${table.conversationId} is null`),
+  conversationFact: uniqueIndex("receptionist_memories_conversation_fact_unique").on(table.studioId, table.clientId, table.conversationId, table.memoryType, table.memoryKey).where(sql`${table.invalidatedAt} is null and ${table.conversationId} is not null`),
+  scope: index("receptionist_memories_scope_idx").on(table.studioId, table.clientId, table.invalidatedAt, table.expiresAt),
+  typeCheck: check("receptionist_memories_type_check", sql`${table.memoryType} in ('preference','interest','question','fact','request','continuity','correction','staff_context')`),
+  sourceCheck: check("receptionist_memories_source_check", sql`${table.source} in ('customer','staff','inference')`),
+  statusCheck: check("receptionist_memories_status_check", sql`(${table.status} = 'verified' and ${table.verifiedAt} is not null and ${table.source} <> 'inference' or ${table.status} = 'unverified' and ${table.verifiedAt} is null)`),
+  valueCheck: check("receptionist_memories_value_check", sql`coalesce(jsonb_typeof(${table.value}) = 'object' and jsonb_typeof(${table.value}->'text') = 'string' and length(trim(${table.value}->>'text')) between 1 and 2000 and ${table.value} - 'text' = '{}'::jsonb, false)`),
+  keyCheck: check("receptionist_memories_key_check", sql`length(trim(${table.memoryKey})) between 1 and 100`),
+  versionCheck: check("receptionist_memories_version_check", sql`${table.version} > 0`),
+  confidenceCheck: check("receptionist_memories_confidence_check", sql`${table.confidence} is null or ${table.confidence} between 0 and 100`),
+}));
+
+export const receptionistMemorySources = pgTable("receptionist_memory_sources", {
+  memoryId: uuid("memory_id").notNull(),
+  studioId: uuid("studio_id").notNull(),
+  clientId: uuid("client_id").notNull(),
+  messageId: uuid("message_id").notNull(),
+}, table => ({
+  memoryFk: foreignKey({ name: "receptionist_memory_sources_memory_fk", columns: [table.memoryId, table.studioId, table.clientId], foreignColumns: [receptionistMemories.id, receptionistMemories.studioId, receptionistMemories.clientId] }).onDelete("cascade"),
+  messageFk: foreignKey({ name: "receptionist_memory_sources_message_fk", columns: [table.messageId, table.studioId, table.clientId], foreignColumns: [conversationMessages.id, conversationMessages.studioId, conversationMessages.clientId] }).onDelete("cascade"),
+  unique: uniqueIndex("receptionist_memory_sources_unique").on(table.memoryId, table.messageId),
+  messageIdx: index("receptionist_memory_sources_message_idx").on(table.studioId, table.clientId, table.messageId),
 }));
 
 export const conversationReadStates = pgTable("conversation_read_states", {

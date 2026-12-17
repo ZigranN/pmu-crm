@@ -36,6 +36,7 @@ describe("receptionist QA prompt assembly", () => {
     expect(qa.prompt + qa.systemPrompt).not.toContain("€50");
     expect(qa.prompt + qa.systemPrompt).not.toContain("Alty");
     expect(italian.systemPrompt).toContain("MANDATORY ITALIAN LANGUAGE");
-    expect(italian.prompt).toContain("€50 deposit");
+    expect(italian.prompt).toContain("No approved studio knowledge provided");
+    expect(italian.prompt + italian.systemPrompt).not.toContain("€50");
   });
 });

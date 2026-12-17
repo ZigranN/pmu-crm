@@ -394,7 +394,7 @@ export async function generateReceptionistReply(
   context: StudioUserContext,
   conversationId: string,
   requestKey?: string,
-  options?: { maxRecentMessages?: number }
+  options?: { maxRecentMessages?: number; languageMode?: "italian" | "ru-qa" }
 ): Promise<ReceptionistReplyOutput> {
   const rateLimitKey = `${context.studioId}:${context.userId}`;
   const rateCheck = globalAiRateLimiter.checkRateLimit(rateLimitKey);
@@ -423,8 +423,18 @@ export async function generateReceptionistReply(
     options
   );
 
-  const { systemPrompt, prompt, promptVersion } = buildReceptionistReplyPrompt(promptInput);
+  const { systemPrompt, prompt, promptVersion } = buildReceptionistReplyPrompt(promptInput, { mode: options?.languageMode });
   const provider = getAiProvider();
+  const diagnostics = {
+    conversationResolved: true,
+    clientResolved: true,
+    messagesLoaded: promptInput.recentMessages.length,
+    memoryLoaded: Boolean(promptInput.conversationSummary),
+    knowledgeCount: promptInput.knowledgeBaseSnippets.length,
+    languageMode: options?.languageMode ?? "italian",
+    promptVersion,
+    provider: provider.name,
+  };
 
   let runId: string | undefined;
   try {
@@ -472,7 +482,9 @@ export async function generateReceptionistReply(
     const { sanitizedReply } = sanitizeReplyDraft(result.data.replyText);
 
     // 2. Validate Italian linguistic compliance
-    const italianValidation = validateItalianResponse(sanitizedReply);
+    const italianValidation = options?.languageMode === "ru-qa"
+      ? { isValid: true, confidence: 1, reason: undefined }
+      : validateItalianResponse(sanitizedReply);
     const requiresFollowup =
       result.data.requiresHumanFollowup || !italianValidation.isValid;
     const confidence = !italianValidation.isValid
@@ -506,8 +518,10 @@ export async function generateReceptionistReply(
         .where(eq(aiRuns.id, runId));
     }
 
+    console.info("receptionist_generation", { ...diagnostics, outcome: "completed" });
     return safeOutput;
   } catch (error: any) {
+    console.info("receptionist_generation", { ...diagnostics, outcome: "failed" });
     if (runId) {
       await executor
         .update(aiRuns)

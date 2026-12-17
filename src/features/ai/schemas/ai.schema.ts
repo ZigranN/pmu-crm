@@ -158,8 +158,9 @@ export type GenerateReplyDraftInput = z.infer<typeof GenerateReplyDraftInputSche
 export const GenerateReceptionistReplyInputSchema = z.object({
   conversationId: z.string().uuid(),
   requestKey: z.string().optional(),
+  languageMode: z.enum(["italian", "ru-qa"]).default("italian"),
 });
-export type GenerateReceptionistReplyInput = z.infer<typeof GenerateReceptionistReplyInputSchema>;
+export type GenerateReceptionistReplyInput = z.input<typeof GenerateReceptionistReplyInputSchema>;
 
 export const GenerateNextActionSuggestionsInputSchema = z.object({
   clientId: z.string().uuid(),

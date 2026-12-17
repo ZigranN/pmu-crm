@@ -249,7 +249,7 @@ export async function seedDefaultStudioKnowledge(
     title: item.title,
     contentIt: item.contentIt,
     keywords: item.keywords,
-    isApproved: true,
+    isApproved: false,
     version: 1,
   }));
 
@@ -379,13 +379,8 @@ export async function findRelevantKnowledge(
   limit: number = 4,
   database: typeof db = db
 ): Promise<KnowledgeBaseEntry[]> {
-  let entries = await getKnowledgeBaseEntries(studioId, { approvedOnly: true }, database);
-
-  if (entries.length === 0) {
-    // If studio knowledge is empty, seed defaults and re-fetch
-    await seedDefaultStudioKnowledge(studioId, database);
-    entries = await getKnowledgeBaseEntries(studioId, { approvedOnly: true }, database);
-  }
+  const entries = (await getKnowledgeBaseEntries(studioId, { approvedOnly: true }, database))
+    .filter((entry) => !DEFAULT_ALTY_PMU_KNOWLEDGE.some((seed) => seed.title === entry.title && seed.contentIt === entry.contentIt));
 
   const queryTokens = query
     .toLowerCase()

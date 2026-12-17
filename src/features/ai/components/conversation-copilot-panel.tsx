@@ -25,6 +25,8 @@ export function ConversationCopilotPanel({
   const [summary, setSummary] = useState<ConversationSummaryOutput | null>(null);
   const [draft, setDraft] = useState<ReplyDraftOutput | null>(null);
   const [receptionistReply, setReceptionistReply] = useState<ReceptionistReplyOutput | null>(null);
+  const [languageMode, setLanguageMode] = useState<"italian" | "ru-qa">("italian");
+  const [replyMode, setReplyMode] = useState<"italian" | "ru-qa">("italian");
   const [loadingSummary, setLoadingSummary] = useState(false);
   const [loadingDraft, setLoadingDraft] = useState(false);
   const [loadingReceptionist, setLoadingReceptionist] = useState(false);
@@ -54,8 +56,10 @@ export function ConversationCopilotPanel({
       const res = await generateReceptionistReplyAction({
         conversationId,
         requestKey: `receptionist-${conversationId}-${Date.now()}`,
+        languageMode,
       });
       setReceptionistReply(res);
+      setReplyMode(languageMode);
     } catch (err: any) {
       setError(err?.message || "Impossibile generare la risposta del receptionist.");
     } finally {
@@ -124,6 +128,11 @@ export function ConversationCopilotPanel({
         </div>
       </div>
 
+      <label className="mt-2 flex items-center gap-2">
+        <input type="checkbox" checked={languageMode === "ru-qa"} onChange={(event) => setLanguageMode(event.target.checked ? "ru-qa" : "italian")} />
+        RU QA (Owner/Admin)
+      </label>
+
       {error && (
         <div className="mt-2 p-2 rounded bg-red-50 text-red-700 dark:bg-red-950/40 dark:text-red-300 text-[11px] flex items-center gap-1.5">
           <AlertCircle className="h-3.5 w-3.5 shrink-0" />
@@ -137,9 +146,9 @@ export function ConversationCopilotPanel({
           <div className="flex items-center justify-between">
             <span className="font-semibold text-emerald-900 dark:text-emerald-200 flex items-center gap-1">
               <Bot className="h-3.5 w-3.5 text-emerald-600" />
-              Risposta Receptionist (Alty Knowledge Grounded):
+              {replyMode === "ru-qa" ? "RU QA — INTERNAL DRAFT, NOT SENT" : "Risposta Receptionist:"}
             </span>
-            {onApplyDraft && (
+            {onApplyDraft && replyMode !== "ru-qa" && (
               <button
                 onClick={() => handleUseDraftText(receptionistReply.replyText)}
                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-medium bg-emerald-100 dark:bg-emerald-900/50 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-200"

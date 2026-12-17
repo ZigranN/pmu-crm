@@ -86,7 +86,7 @@ export function assembleReceptionistPromptInput(data: ReceptionistContextData): 
     recentMessages: data.messages.map((m) => ({
       direction: m.direction,
       senderName: m.direction === "INBOUND" ? data.inboundSenderName || data.clientName || "Cliente" : "Staff Studio",
-      body: ContextRedactor.redactSensitivePatterns(m.body || ""),
+      body: ContextRedactor.redactSensitivePatterns((m.body || "").slice(0, 2000)),
       sentAt: m.sentAt ? new Date(m.sentAt).toISOString() : "unknown",
     })),
     knowledgeBaseSnippets: data.knowledgeBaseSnippets.map((kb) => ({ category: kb.category, title: kb.title, contentIt: kb.contentIt })),
@@ -214,7 +214,8 @@ export async function assembleConversationContext(
   const msgs = await dbInstance.query.conversationMessages.findMany({
     where: and(
       eq(conversationMessages.conversationId, conversationId),
-      eq(conversationMessages.studioId, studioId)
+      eq(conversationMessages.studioId, studioId),
+      eq(conversationMessages.clientId, conv.clientId)
     ),
     orderBy: [conversationMessages.sentAt],
     limit: 30,
@@ -366,7 +367,7 @@ export async function assembleReceptionistContext(
   }
 
   const client = conv.client;
-  if (!client) {
+  if (!client || client.studioId !== studioId || client.id !== conv.clientId || client.deletedAt) {
     throw new Error(`Client associated with conversation ${conversationId} not found in studio ${studioId}`);
   }
 
@@ -381,13 +382,18 @@ export async function assembleReceptionistContext(
 
   // 4. Fetch all messages in strict chronological order
   const maxRecent = options?.maxRecentMessages || 12;
-  const rawMsgs = await dbInstance.query.conversationMessages.findMany({
+  const allMsgs = await dbInstance.query.conversationMessages.findMany({
     where: and(
       eq(conversationMessages.conversationId, conversationId),
-      eq(conversationMessages.studioId, studioId)
+      eq(conversationMessages.studioId, studioId),
+      eq(conversationMessages.clientId, client.id)
     ),
     orderBy: [asc(conversationMessages.sentAt)],
   });
+  const rawMsgs = allMsgs.filter((message: any) =>
+    message.direction === "INBOUND" || message.channel === "MANUAL" ||
+    message.providerMetadata?.sentViaApi === true || Boolean(message.providerMessageId)
+  );
 
   // Extract channel from the most recent message or fallback to WhatsApp
   const lastMsg = rawMsgs[rawMsgs.length - 1];
@@ -404,8 +410,8 @@ export async function assembleReceptionistContext(
   let recentSlice = rawMsgs;
 
   if (rawMsgs.length > maxRecent) {
-    recentSlice = rawMsgs.slice(-maxRecent);
     const earlierMsgs = rawMsgs.slice(0, rawMsgs.length - maxRecent);
+    recentSlice = [...earlierMsgs.filter((m: any) => m.direction === "INBOUND").slice(0, 8), ...rawMsgs.slice(-maxRecent)];
 
     // Look for recent completed summary run
     const lastSummaryRun = await dbInstance.query.aiRuns.findFirst({
@@ -420,9 +426,6 @@ export async function assembleReceptionistContext(
 
     if (lastSummaryRun?.result && typeof lastSummaryRun.result === "object" && (lastSummaryRun.result as any).summary) {
       conversationSummary = (lastSummaryRun.result as any).summary;
-    } else {
-      // Deterministic fallback summary for earlier messages
-      conversationSummary = `Cronologia precedente (${earlierMsgs.length} messaggi): la cliente ${client.fullName || client.firstName} ha discusso richieste di informazioni con lo studio.`;
     }
   }
 

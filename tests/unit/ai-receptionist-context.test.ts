@@ -80,6 +80,14 @@ describe("AI Receptionist Context & Italian Knowledge Memory", () => {
 
     // 3. Seed Knowledge Base for Studio A
     await seedDefaultStudioKnowledge(studioAId, db);
+    await db.insert(s.studioKnowledgeBase).values({
+      studioId: studioAId,
+      category: "brows",
+      title: "Sopracciglia test approvato",
+      contentIt: "Informazioni approvate sulle sopracciglia.",
+      keywords: ["powder", "brows"],
+      isApproved: true,
+    });
   });
 
   it("1. Assembles multi-turn conversation context in strict chronological order with verified CRM facts", async () => {
@@ -131,6 +139,7 @@ describe("AI Receptionist Context & Italian Knowledge Memory", () => {
       direction: "OUTBOUND",
       channel: "WHATSAPP",
       body: "Gentile Giulia, buongiorno! Il nostro trattamento di Powder Brows crea una sfumatura naturale e definita.",
+      providerMetadata: { sentViaApi: true },
       sentAt: new Date(Date.now() - 20 * 60 * 1000),
     });
 
@@ -261,6 +270,23 @@ describe("AI Receptionist Context & Italian Knowledge Memory", () => {
     await expect(
       assembleReceptionistContext(db, studioAId, convB.id)
     ).rejects.toThrow(`Conversation ${convB.id} not found in studio ${studioAId}`);
+  });
+
+  it("rejects receptionist context for a deleted client", async () => {
+    const [client] = await db.insert(s.clients).values({
+      studioId: studioAId,
+      firstName: "Synthetic",
+      fullName: "Synthetic Deleted",
+      phone: "+390000000001",
+      clientStatus: "new_lead",
+      deletedAt: new Date(),
+    }).returning();
+    const [conversation] = await db.insert(s.conversations).values({
+      studioId: studioAId,
+      clientId: client.id,
+    }).returning();
+
+    await expect(assembleReceptionistContext(db, studioAId, conversation.id)).rejects.toThrow();
   });
 
   it("5. Redacts payment card details and secret tokens from untrusted customer messages", () => {
