@@ -67,17 +67,89 @@ test("every journal entry has a linked snapshot and increasing timestamp", async
   const journal = await readJson(path.join(migrationsFolder, "meta/_journal.json"));
   let previous;
   let previousTime = 0;
+  const ids = new Set();
   for (const [index, entry] of journal.entries.entries()) {
     assert.equal(entry.idx, index);
     assert.ok(entry.when > previousTime);
+    assert.match(entry.tag, new RegExp(`^${String(index).padStart(4, "0")}_`));
+    assert.ok((await readFile(path.join(migrationsFolder, `${entry.tag}.sql`), "utf8")).trim());
     const snapshot = await readJson(path.join(
       migrationsFolder, "meta", `${String(index).padStart(4, "0")}_snapshot.json`,
     ));
     assert.equal(snapshot.dialect, "postgresql");
+    assert.match(snapshot.id, /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i);
+    assert.ok(!ids.has(snapshot.id));
+    ids.add(snapshot.id);
     if (previous) assert.equal(snapshot.prevId, previous.id);
     previous = snapshot;
     previousTime = entry.when;
   }
+});
+
+test("0043 snapshot changes only memory tables and supporting indexes", async () => {
+  const before = await readJson(path.join(migrationsFolder, "meta/0042_snapshot.json"));
+  const after = await readJson(path.join(migrationsFolder, "meta/0043_snapshot.json"));
+  assert.equal(after.prevId, before.id);
+  for (const name of ["public.receptionist_memories", "public.receptionist_memory_sources"]) {
+    assert.ok(after.tables[name]);
+    delete after.tables[name];
+  }
+  for (const [table, index] of [["public.conversations", "conversations_memory_identity"], ["public.conversation_messages", "conversation_messages_memory_identity"]]) {
+    assert.equal(after.tables[table].indexes[index].isUnique, true);
+    delete after.tables[table].indexes[index];
+  }
+  after.id = before.id;
+  after.prevId = before.prevId;
+  assert.deepEqual(after, before);
+});
+
+test("0042 to 0043 preserves data and enforces scoped memory constraints", async (t) => {
+  const engine = new PGlite();
+  t.after(() => engine.close());
+  const folder = await mkdtemp(path.join(process.cwd(), ".migration-0042-"));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  await mkdir(path.join(folder, "meta"));
+  const journal = await readJson(path.join(migrationsFolder, "meta/_journal.json"));
+  const entries = journal.entries.filter((entry) => entry.idx <= 42);
+  await writeFile(path.join(folder, "meta/_journal.json"), JSON.stringify({ ...journal, entries }));
+  for (const entry of entries) await copyFile(path.join(migrationsFolder, `${entry.tag}.sql`), path.join(folder, `${entry.tag}.sql`));
+  await migrate(drizzle(engine), { migrationsFolder: folder });
+  await engine.exec(`
+    insert into studios (id,name,slug) values ('00000000-0000-0000-0000-000000000001','A','upgrade-a'),('00000000-0000-0000-0000-000000000002','B','upgrade-b');
+    insert into clients (id,studio_id,first_name,full_name,phone,client_status) values
+      ('00000000-0000-0000-0000-000000000011','00000000-0000-0000-0000-000000000001','A','A','111','new_lead'),
+      ('00000000-0000-0000-0000-000000000012','00000000-0000-0000-0000-000000000002','B','B','222','new_lead');
+    insert into payments (studio_id,client_id,total_amount_cents,balance_amount_cents) values ('00000000-0000-0000-0000-000000000001','00000000-0000-0000-0000-000000000011',100,100);
+    insert into audit_logs (studio_id,action,entity_type,entity_id,metadata,contract_version) values ('00000000-0000-0000-0000-000000000001','legacy_custom_event','client','00000000-0000-0000-0000-000000000011','{"preserve":true}',0);
+    insert into "user" (id,name,email,"emailVerified","createdAt","updatedAt") values ('migration-user','Test','migration-user@example.test',false,now(),now());
+    insert into services (id,studio_id,name,category,procedure_type,price_cents,duration_minutes) values ('00000000-0000-0000-0000-000000000031','00000000-0000-0000-0000-000000000001','Test','brows','brows',100,60);
+    insert into masters (id,studio_id,display_name) values ('00000000-0000-0000-0000-000000000032','00000000-0000-0000-0000-000000000001','Test');
+    insert into appointments (studio_id,client_id,master_id,service_id,start_at,end_at,source,created_by_id,service_snapshot,client_snapshot,master_snapshot,price_snapshot_cents,duration_snapshot_minutes)
+      values ('00000000-0000-0000-0000-000000000001','00000000-0000-0000-0000-000000000011','00000000-0000-0000-0000-000000000032','00000000-0000-0000-0000-000000000031','2026-10-10 10:00','2026-10-10 11:00','other','migration-user','{}','{}','{}',100,60);
+    insert into conversations (id,studio_id,client_id) values ('00000000-0000-0000-0000-000000000021','00000000-0000-0000-0000-000000000002','00000000-0000-0000-0000-000000000012');
+  `);
+  const tables = ["clients", "appointments", "payments", "audit_logs"];
+  const before = await Promise.all(tables.map(async (table) => (await engine.query(`select * from ${table} order by id`)).rows));
+  await migrate(drizzle(engine), { migrationsFolder });
+  await migrate(drizzle(engine), { migrationsFolder });
+  assert.deepEqual(await Promise.all(tables.map(async (table) => (await engine.query(`select * from ${table} order by id`)).rows)), before);
+  const history = (await engine.query("select hash from drizzle.__drizzle_migrations order by created_at")).rows;
+  assert.deepEqual(history.map((row) => row.hash), readMigrationFiles({ migrationsFolder }).map((migration) => migration.hash));
+  const insert = (studio, client, conversation, key, value = '{"text":"brows"}') => engine.query(
+    `insert into receptionist_memories (studio_id,client_id,conversation_id,memory_type,memory_key,value,source) values ($1,$2,$3,'interest',$4,$5::jsonb,'customer')`,
+    [studio, client, conversation, key, value],
+  );
+  const a = "00000000-0000-0000-0000-000000000001", ca = "00000000-0000-0000-0000-000000000011";
+  await insert(a, ca, null, "zone");
+  await assert.rejects(insert(a, ca, null, "zone"));
+  await assert.rejects(insert(a, "00000000-0000-0000-0000-000000000012", null, "cross"));
+  await assert.rejects(insert(a, ca, "00000000-0000-0000-0000-000000000021", "cross"));
+  await assert.rejects(insert(a, ca, null, "bad", "{}"));
+  await engine.exec("begin");
+  await insert(a, ca, null, "rollback");
+  await engine.exec("rollback");
+  assert.equal((await engine.query("select id from receptionist_memories where memory_key = 'rollback'")).rows.length, 0);
+  assert.equal((await engine.query("select to_regclass('public.receptionist_memory_sources') as name")).rows[0].name, "receptionist_memory_sources");
 });
 
 test("recovered snapshot changes only the six missing client columns", async () => {

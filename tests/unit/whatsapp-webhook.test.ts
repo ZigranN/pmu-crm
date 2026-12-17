@@ -4,9 +4,11 @@ import { NextRequest } from "next/server";
 import { GET, POST } from "@/app/api/webhooks/whatsapp/route";
 import {
   verifyWhatsAppWebhookSignature,
+  parseWhatsAppWebhook,
 } from "@/features/whatsapp/server/webhook-parser";
 import {
   generateWhatsAppConsultationDraft,
+  resolveStudioForInbound,
 } from "@/features/whatsapp/server/orchestrator";
 
 vi.mock("@/features/whatsapp/server/orchestrator", async (importOriginal) => {
@@ -99,6 +101,12 @@ describe("WhatsApp Webhook Endpoint & Inbound Processing Safety", () => {
       expect(check.reason).toBe("Invalid signature digest");
     });
 
+    it("rejects a valid digest followed by non-hex characters", () => {
+      const payload = "{}";
+      const digest = createHmac("sha256", appSecret).update(payload).digest("hex");
+      expect(verifyWhatsAppWebhookSignature(payload, `sha256=${digest}zz`, appSecret).valid).toBe(false);
+    });
+
     it("rejects missing signature header when secret is configured", () => {
       const payload = JSON.stringify({ object: "whatsapp_business_account", entry: [] });
 
@@ -106,6 +114,24 @@ describe("WhatsApp Webhook Endpoint & Inbound Processing Safety", () => {
       expect(check.valid).toBe(false);
       expect(check.reason).toContain("Missing X-Hub-Signature-256");
     });
+
+    it("fails closed without an app secret", () => {
+      expect(verifyWhatsAppWebhookSignature("{}", null, undefined).valid).toBe(false);
+    });
+  });
+
+  it("never resolves a studio from an unverified display number or default", async () => {
+    const database = { select: vi.fn() };
+    expect(await resolveStudioForInbound({
+      providerMessageId: "wamid.synthetic", fromPhone: "391234567890", phoneNumberId: "asset",
+      displayPhoneNumber: "+39000000000", body: "test", timestamp: new Date(), rawPayload: {},
+    }, database)).toBeNull();
+    expect(database.select).not.toHaveBeenCalled();
+  });
+
+  it("safely ignores malformed webhook records", () => {
+    expect(parseWhatsAppWebhook(null as never).messages).toEqual([]);
+    expect(parseWhatsAppWebhook({ object: "whatsapp_business_account", entry: [null] } as never).messages).toEqual([]);
   });
 
   describe("3. POST /api/webhooks/whatsapp - Inbound Webhook Execution Safety", () => {

@@ -17,11 +17,7 @@ export function verifyWhatsAppWebhookSignature(
   appSecret: string | undefined
 ): VerifySignatureResult {
   if (!appSecret || appSecret.trim().length === 0) {
-    // If appSecret not configured in environment, validation is skipped only in test/dev
-    if (process.env.NODE_ENV === "production") {
-      return { valid: false, reason: "WHATSAPP_APP_SECRET is not configured in production" };
-    }
-    return { valid: true };
+    return { valid: false, reason: "WHATSAPP_APP_SECRET is not configured" };
   }
 
   if (!signatureHeader) {
@@ -34,6 +30,9 @@ export function verifyWhatsAppWebhookSignature(
   }
 
   const expectedSignatureHex = parts[1];
+  if (!/^[0-9a-f]{64}$/i.test(expectedSignatureHex)) {
+    return { valid: false, reason: "Malformed signature digest" };
+  }
   const hmac = createHmac("sha256", appSecret);
   hmac.update(rawBody);
   const calculatedSignatureHex = hmac.digest("hex");
@@ -67,14 +66,15 @@ export function parseWhatsAppWebhook(payload: WhatsAppWebhookPayload): ParseWebh
     statuses: [],
   };
 
-  if (payload.object !== "whatsapp_business_account" || !Array.isArray(payload.entry)) {
+  if (!payload || typeof payload !== "object" || payload.object !== "whatsapp_business_account" || !Array.isArray(payload.entry)) {
     return result;
   }
 
   for (const entry of payload.entry) {
-    if (!Array.isArray(entry.changes)) continue;
+    if (!entry || !Array.isArray(entry.changes)) continue;
 
     for (const change of entry.changes) {
+      if (!change || change.field !== "messages") continue;
       const value = change.value;
       if (!value) continue;
 
@@ -85,7 +85,7 @@ export function parseWhatsAppWebhook(payload: WhatsAppWebhookPayload): ParseWebh
       const contactMap = new Map<string, string>();
       if (Array.isArray(value.contacts)) {
         for (const contact of value.contacts) {
-          if (contact.wa_id && contact.profile?.name) {
+          if (contact && typeof contact.wa_id === "string" && typeof contact.profile?.name === "string") {
             contactMap.set(contact.wa_id, contact.profile.name);
           }
         }
@@ -94,6 +94,7 @@ export function parseWhatsAppWebhook(payload: WhatsAppWebhookPayload): ParseWebh
       // 1. Process Messages
       if (Array.isArray(value.messages)) {
         for (const msg of value.messages) {
+          if (!msg || typeof msg.from !== "string" || !msg.from || typeof msg.id !== "string" || !msg.id || typeof msg.type !== "string" || !msg.type || typeof phoneNumberId !== "string" || !phoneNumberId) continue;
           const fromPhone = msg.from;
           const providerMessageId = msg.id;
           const timestamp = msg.timestamp
@@ -130,6 +131,7 @@ export function parseWhatsAppWebhook(payload: WhatsAppWebhookPayload): ParseWebh
       // 2. Process Status updates
       if (Array.isArray(value.statuses)) {
         for (const status of value.statuses) {
+          if (!status || typeof status.id !== "string" || typeof status.status !== "string") continue;
           const timestamp = status.timestamp
             ? new Date(parseInt(status.timestamp, 10) * 1000)
             : new Date();

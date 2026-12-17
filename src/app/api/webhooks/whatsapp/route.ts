@@ -20,10 +20,9 @@ export async function GET(request: NextRequest) {
 
   const expectedToken =
     process.env.WHATSAPP_VERIFY_TOKEN ||
-    process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN ||
-    "pmu_whatsapp_verify_token";
+    process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN;
 
-  if (mode === "subscribe" && token === expectedToken) {
+  if (expectedToken && mode === "subscribe" && token === expectedToken) {
     return new NextResponse(challenge ?? "", {
       status: 200,
       headers: { "Content-Type": "text/plain" },
@@ -76,13 +75,13 @@ export async function POST(request: NextRequest) {
     try {
       const res = await processInboundWhatsAppMessage(msg);
       results.push(res);
-    } catch (err: any) {
-      // Log error but do not fail the webhook delivery to prevent Meta retry loops
-      console.error("[WhatsApp Webhook] Error processing message:", err);
-      results.push({
-        handled: false,
-        reason: err?.message || String(err),
-      });
+      if (!res.handled) {
+        console.warn("[WhatsApp Webhook] Inbound message not attributed");
+      }
+    } catch {
+      // Infrastructure failures should be retried; never log message contents.
+      console.error("[WhatsApp Webhook] Message processing failed");
+      return NextResponse.json({ error: "Temporary processing failure" }, { status: 503 });
     }
   }
 

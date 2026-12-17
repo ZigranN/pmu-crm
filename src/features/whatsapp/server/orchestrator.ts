@@ -17,6 +17,9 @@ import type { ParsedWhatsAppInboundMessage } from "../domain/types";
 import { generateReceptionistReply } from "@/features/ai/server/service";
 import { getStudioAiSettings } from "@/features/ai/server/knowledge-base";
 
+// First release: automatic provider dispatch is prohibited, regardless of studio settings.
+const AUTOMATIC_WHATSAPP_DISPATCH_ALLOWED: boolean = false;
+
 export interface ProcessWebhookResult {
   handled: boolean;
   scenario?:
@@ -83,46 +86,13 @@ export async function generateWhatsAppConsultationDraft(body: string): Promise<s
  * Enforces strict multi-tenant isolation based on connected WhatsApp phone number / ID.
  */
 export async function resolveStudioForInbound(
-  inbound: ParsedWhatsAppInboundMessage,
-  database: any = db
+  _inbound: ParsedWhatsAppInboundMessage,
+  _database: any = db
 ): Promise<typeof studios.$inferSelect | null> {
-  // 1. Try matching studio by whatsappNumber or displayPhoneNumber
-  const cleanedDisplay = inbound.displayPhoneNumber ? normalizePhone(inbound.displayPhoneNumber) : null;
-  if (cleanedDisplay) {
-    const [matched] = await database
-      .select()
-      .from(studios)
-      .where(
-        and(
-          eq(studios.isActive, true),
-          eq(studios.whatsappNumber, cleanedDisplay)
-        )
-      );
-    if (matched) return matched;
-  }
-
-  // 2. Try finding any active studio if phone number matches studio phone
-  if (cleanedDisplay) {
-    const [matchedPhone] = await database
-      .select()
-      .from(studios)
-      .where(
-        and(
-          eq(studios.isActive, true),
-          eq(studios.phone, cleanedDisplay)
-        )
-      );
-    if (matchedPhone) return matchedPhone;
-  }
-
-  // 3. Fallback to primary active studio in single-studio or default setup
-  const [defaultStudio] = await database
-    .select()
-    .from(studios)
-    .where(eq(studios.isActive, true))
-    .limit(1);
-
-  return defaultStudio ?? null;
+  // No authoritative WhatsApp asset mapping exists yet. Never infer tenant ownership
+  // from display numbers or a default studio.
+  void _database;
+  return null;
 }
 
 /**
@@ -402,7 +372,7 @@ export async function processInboundWhatsAppMessage(
   }
 
   // If legacy opt-in enabled with standard consultation fallback
-  if (options.enableAutoReply === true && aiSettings.defaultMode === "HUMAN") {
+  if (AUTOMATIC_WHATSAPP_DISPATCH_ALLOWED && options.enableAutoReply === true && aiSettings.defaultMode === "HUMAN") {
     const replyText = await generateWhatsAppConsultationDraft(inbound.body);
     const sendRes = await whatsappClient.sendTextMessage({
       to: inbound.fromPhone,
@@ -448,8 +418,9 @@ export async function processInboundWhatsAppMessage(
   }
 
   const isAutoSendEnabled =
-    options.enableAutoReply === true ||
-    (aiSettings.autoReplyEnabled === true && !aiSettings.emergencyKillSwitch && conv.autoReplyMode === "AUTO");
+    AUTOMATIC_WHATSAPP_DISPATCH_ALLOWED &&
+    (options.enableAutoReply === true ||
+    (aiSettings.autoReplyEnabled === true && !aiSettings.emergencyKillSwitch && conv.autoReplyMode === "AUTO"));
 
   // 7. Generate Italian AI Receptionist Response
   try {
